@@ -1,0 +1,42 @@
+{
+  "input": {
+    "magic": "APF_VER_1",
+    "controllers": [
+      {
+        "type": "default",
+        "mappings": [
+          {
+            "id": 0,
+            "name": "Joystick Fire",
+            "key": "pad_btn_a"
+          },
+          {
+            "id": 1,
+            "name": "Return Key",
+            "key": "pad_btn_b"
+          },
+          {
+            "id": 2,
+            "name": "Space Key",
+            "key": "pad_btn_x"
+          },
+          {
+            "id": 3,
+            "name": "Option",
+            "key": "pad_btn_y"
+          },
+          {
+            "id": 4,
+            "name": "Start (console)",
+            "key": "pad_btn_start"
+          },
+          {
+            "id": 5,
+            "name": "Select (console)",
+            "key": "pad_btn_select"
+          }
+        ]
+      }
+    ]
+  }
+}

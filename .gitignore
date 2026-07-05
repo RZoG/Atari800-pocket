@@ -1,0 +1,11 @@
+src/fpga/db/
+src/fpga/incremental_db/
+src/fpga/output_files/*
+!src/fpga/output_files/.gitignore
+src/fpga/c5_pin_model_dump.txt
+src/fpga/*.qws
+src/fpga/*.ipregen.rpt
+sim/work/
+out/
+*.rbf_r
+!pkg/Cores/cbravoa.Atari800/bitstream.rbf_r
