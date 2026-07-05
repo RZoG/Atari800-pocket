@@ -3,9 +3,9 @@
     "magic": "APF_VER_1",
     "data_slots": [
       {
-        "name": "XL OS ROM",
+        "name": "XL OS ROM (optional)",
         "id": 0,
-        "required": true,
+        "required": false,
         "parameters": "0x109",
         "filename": "ATARIXL.ROM",
         "extensions": ["rom", "bin"],
@@ -14,9 +14,9 @@
         "address": "0x10000000"
       },
       {
-        "name": "BASIC ROM",
+        "name": "BASIC ROM (optional)",
         "id": 1,
-        "required": true,
+        "required": false,
         "parameters": "0x109",
         "filename": "ATARIBAS.ROM",
         "extensions": ["rom", "bin"],

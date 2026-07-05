@@ -28,6 +28,7 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+use work.default_roms_pkg.all;
 
 entity atari800_pocket is
 generic (
@@ -67,6 +68,12 @@ port (
     consol_option : in std_logic;
     key_return    : in std_logic;                     -- 1 = pressed
     key_space     : in std_logic;
+    boot_basic    : in std_logic;                     -- 1 = classic BASIC boot;
+                                                      -- 0 (default) = hold Option
+                                                      -- through the boot window so
+                                                      -- the XL OS skips BASIC:
+                                                      -- cart boots directly, no
+                                                      -- cart drops into self-test
 
     -- debug taps (for the simulation testbench; unconnected in synthesis)
     dbg_sof       : out std_logic;
@@ -104,13 +111,20 @@ architecture rtl of atari800_pocket is
     -- byte-lane BRAM banks (single write port per lane; loader muxed in
     -- during reset). Word-indexed, 4 lanes of 8 bits.
     type ram_lane_t   is array (0 to 32767) of std_logic_vector(7 downto 0); -- 128 KB
-    type os_lane_t    is array (0 to 4095)  of std_logic_vector(7 downto 0); -- 16 KB
-    type basic_lane_t is array (0 to 2047)  of std_logic_vector(7 downto 0); -- 8 KB
+    -- os_lane_t (16 KB) / basic_lane_t (8 KB) come from default_roms_pkg
     type cart_lane_t  is array (0 to 16383) of std_logic_vector(7 downto 0); -- 64 KB
-    signal ram0, ram1, ram2, ram3         : ram_lane_t;
-    signal os0, os1, os2, os3             : os_lane_t;
-    signal basic0, basic1, basic2, basic3 : basic_lane_t;
-    signal cart0, cart1, cart2, cart3     : cart_lane_t;
+    signal ram0, ram1, ram2, ram3 : ram_lane_t;
+    -- OS/BASIC power up holding AltirraOS-XL / Altirra BASIC so the core
+    -- boots with no SD files; the optional data slots overwrite them.
+    signal os0    : os_lane_t    := DEFAULT_OS_LANE0;
+    signal os1    : os_lane_t    := DEFAULT_OS_LANE1;
+    signal os2    : os_lane_t    := DEFAULT_OS_LANE2;
+    signal os3    : os_lane_t    := DEFAULT_OS_LANE3;
+    signal basic0 : basic_lane_t := DEFAULT_BASIC_LANE0;
+    signal basic1 : basic_lane_t := DEFAULT_BASIC_LANE1;
+    signal basic2 : basic_lane_t := DEFAULT_BASIC_LANE2;
+    signal basic3 : basic_lane_t := DEFAULT_BASIC_LANE3;
+    signal cart0, cart1, cart2, cart3 : cart_lane_t;
 
     -- registered read data per bank (lane-wide)
     signal ram_q, os_q, basic_q, cart_q : std_logic_vector(31 downto 0);
@@ -167,6 +181,11 @@ architecture rtl of atari800_pocket is
     signal keyboard_scan     : std_logic_vector(5 downto 0);
     signal keyboard_response : std_logic_vector(1 downto 0);
     signal vkeys : std_logic_vector(63 downto 0) := (others => '0');
+
+    -- boot-window Option injection (~0.58 s at 28.6875 MHz; the OS samples
+    -- Option once, early in the cold-start sequence)
+    signal boot_opt_cnt : unsigned(23 downto 0) := (others => '1');
+    signal consol_option_eff : std_logic;
 
     function car_mode_lut(t : unsigned(7 downto 0)) return std_logic_vector is
     begin
@@ -559,6 +578,27 @@ begin
     keyboard_response(1) <= '1';  -- no shift/control/break
 
     ------------------------------------------------------------------------
+    -- Boot behaviour: with boot_basic = '0', hold CONSOL_OPTION for the boot
+    -- window after every reset so the XL OS disables BASIC (self-test when
+    -- no cartridge, direct cart start otherwise). The user's own Option
+    -- button still works at any time.
+    ------------------------------------------------------------------------
+    boot_opt : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            if reset_n = '0' then
+                boot_opt_cnt <= (others => '1');
+            elsif boot_opt_cnt /= 0 then
+                boot_opt_cnt <= boot_opt_cnt - 1;
+            end if;
+        end if;
+    end process;
+
+    consol_option_eff <= consol_option or
+                         (not boot_basic) when boot_opt_cnt /= 0 else
+                         consol_option;
+
+    ------------------------------------------------------------------------
     -- The Atari core (generics as proven on the Tang Nano build)
     ------------------------------------------------------------------------
     core : entity work.atari800core_simple_sdram
@@ -616,7 +656,7 @@ begin
         ENABLE_179_EARLY => open,
         PORTA_OUT_EXP => open,
 
-        CONSOL_OPTION => consol_option,
+        CONSOL_OPTION => consol_option_eff,
         CONSOL_SELECT => consol_select,
         CONSOL_START  => consol_start,
 

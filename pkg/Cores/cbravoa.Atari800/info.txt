@@ -3,13 +3,16 @@ Atari 800XL
 Atari 800XL home computer core (NTSC, 128 KB RAM), ported from the
 Tang Nano 20K build of Mark Watson's atari800core.
 
-Required files in Assets/atari800/common/:
-  ATARIXL.ROM  - 16 KB XL OS ROM
-  ATARIBAS.ROM - 8 KB Atari BASIC ROM
-(These are copyrighted; not included. The Altirra OS/BASIC replacements
-also work and are freely distributable.)
+Works out of the box: AltirraOS-XL and Altirra BASIC (Avery Lee's
+freely-distributable replacements) are built into the core. Original
+ATARIXL.ROM / ATARIBAS.ROM can optionally be placed in
+Assets/atari800/common/ and will be used instead.
 
-Without a cartridge the machine boots to Atari BASIC.
+Boot behaviour: like a console. With a cartridge loaded it boots
+straight into the game; without one it drops into the self-test
+screen. Enable "Boot to BASIC" in Core Settings for the classic
+BASIC prompt.
+
 Load a cartridge (.car or raw .rom up to 64 KB) to play games.
 
 Controls:
@@ -17,6 +20,6 @@ Controls:
   A         fire
   B         Return key
   X         Space key
-  Y         Option (hold at boot to disable BASIC)
+  Y         Option
   Start     console Start
   Select    console Select

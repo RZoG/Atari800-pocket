@@ -9,6 +9,15 @@
         "enabled": true,
         "address": "0x50",
         "value": 1
+      },
+      {
+        "name": "Boot to BASIC",
+        "id": 11,
+        "type": "check",
+        "enabled": true,
+        "persist": true,
+        "address": "0x54",
+        "defaultval": 0
       }
     ],
     "messages": []

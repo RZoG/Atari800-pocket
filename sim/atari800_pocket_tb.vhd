@@ -26,7 +26,9 @@ use std.textio.all;
 
 entity atari800_pocket_tb is
 generic (
-    RUN_FRAMES : integer := 3
+    RUN_FRAMES : integer := 3;
+    EMBEDDED_BOOT : integer := 0   -- 1: skip loader streaming, boot the
+                                   -- built-in AltirraOS/BASIC images
 );
 end atari800_pocket_tb;
 
@@ -142,6 +144,7 @@ begin
         consol_option => '0',
         key_return    => '0',
         key_space     => '0',
+        boot_basic    => '0',   -- ship default: Option held -> self-test/cart
         dbg_sof       => dbg_sof,
         dbg_blank     => dbg_blank,
         dbg_mem_done  => dbg_mem_done,
@@ -175,6 +178,15 @@ begin
     begin
         reset_n <= '0';
         wait for 20*TCLK;
+
+        if EMBEDDED_BOOT = 1 then
+            wait for 200*TCLK;
+            report "=== releasing reset (embedded AltirraOS boot) ===";
+            reset_n <= '1';
+            wait until done;
+            report "=== stimulus done ===";
+            wait;
+        end if;
 
         -- stream OS ROM (region 00), one byte every 4 clk_core like data_loader
         for i in 0 to 16383 loop
@@ -301,8 +313,8 @@ begin
                         done <= true;
                         wait;
                     end if;
-                    -- dump the next full frame after the first
-                    if frame_no >= 1 and not ppm_open then
+                    -- dump only the last two frames (PPM writes are slow)
+                    if frame_no >= RUN_FRAMES-2 and not ppm_open then
                         file_open(ppm, "frame" & integer'image(frame_no) & ".ppm", write_mode);
                         write(l, string'("P3")); writeline(ppm, l);
                         write(l, string'("352 240")); writeline(ppm, l);

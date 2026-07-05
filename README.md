@@ -4,11 +4,18 @@ Atari 800XL core for the **Analogue Pocket** (openFPGA), ported from the
 [Tang Nano 20K build](https://github.com/carlosbravoa/atari800_tang_nano20k)
 of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
 
-## Status (v0.1.0 — first bring-up)
+## Status (v0.2.0 — hardware-confirmed v0.1 + built-in ROMs)
 
+- v0.1 confirmed working on Pocket hardware (boots, loads ROMs, plays carts).
 - NTSC 800XL, 128 KB RAM, chipset (6502C/ANTIC/GTIA/POKEY/PIA) verified in
   simulation; timing-clean bitstream for the Pocket's 5CEBA4.
-- OS ROM + BASIC loaded via APF data slots; boots to BASIC / self-test.
+- **Zero-file boot**: AltirraOS-XL 3.11 + Altirra BASIC are embedded in the
+  bitstream (freely-distributable replacements, license in `roms/README.md`);
+  the OS/BASIC data slots remain as optional overrides for original ROMs
+  (`ATARIXL.ROM` / `ATARIBAS.ROM` in `Assets/atari800/common/` auto-load).
+- **Console-style boot**: Option is held automatically through the boot
+  window, so a cartridge starts directly and no cartridge drops into
+  self-test. "Boot to BASIC" in Core Settings restores the BASIC prompt.
 - Cartridges up to 64 KB: raw `.rom` (2/4/8/16 K, mapper from size) and `.car`
   (16-byte header parsed in RTL, common types mapped).
 - Video: native 352x240 into the Pocket scaler at 7.171875 MHz, genlocked

@@ -8,6 +8,7 @@ GHDL=${GHDL:-$HOME/tools/ghdl-mcode-6.0.0-ubuntu24.04-x86_64/bin/ghdl}
 RTL=$(cd ../rtl && pwd)
 FLAGS="--std=93c -fsynopsys -fexplicit"
 RUN_FRAMES=${1:-3}
+EMBEDDED=${2:-0}
 
 mkdir -p work
 cd work
@@ -64,6 +65,7 @@ $TNG/address_decoder.vhdl
 $A8/internalromram.vhd
 $A8/atari800core.vhd
 $A8/atari800core_simple_sdram.vhd
+$PKT/default_roms_pkg.vhd
 $PKT/atari800_pocket.vhd
 ../atari800_pocket_tb.vhd
 "
@@ -88,6 +90,7 @@ echo "=== analysis clean (pass $pass) ==="
 $GHDL -e $FLAGS atari800_pocket_tb
 
 echo "=== running $RUN_FRAMES frames ==="
-$GHDL -r $FLAGS atari800_pocket_tb -gRUN_FRAMES="$RUN_FRAMES" \
-    --ieee-asserts=disable 2>&1 | grep -v "metavalue" | tail -60
+$GHDL -r $FLAGS atari800_pocket_tb -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" \
+    --ieee-asserts=disable 2>&1 | grep -v "metavalue" > sim_run.log
+tail -60 sim_run.log
 echo "=== done: frames in sim/work/frame*.ppm, log in stdout ==="

@@ -328,12 +328,16 @@ end
 
 // runtime settings, latched on clk_74a from interact.json writes
     reg             soft_reset_arm = 0;
+    reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
 always @(posedge clk_74a) begin
     soft_reset_arm <= 0;
     if(bridge_wr) begin
         casex(bridge_addr)
         32'h00000050: begin
             soft_reset_arm <= 1;    // "Reset" action in interact.json
+        end
+        32'h00000054: begin
+            boot_basic <= bridge_wr_data[0];    // "Boot to BASIC" check
         end
         endcase
     end
@@ -679,6 +683,9 @@ synch_3 #(.WIDTH(32)) s06(cont2_key, cont2_key_s, clk_core);
                            cont2_key_s[1],
                            cont2_key_s[0] };
 
+    wire boot_basic_s;
+synch_3 s07(boot_basic, boot_basic_s, clk_core);
+
     wire consol_start  = cont1_key_s[15];    // Start button
     wire consol_select = cont1_key_s[14];    // Select button
     wire consol_option = cont1_key_s[7];     // Y
@@ -721,6 +728,7 @@ atari800_pocket atari (
     .consol_option  ( consol_option ),
     .key_return     ( key_return ),
     .key_space      ( key_space ),
+    .boot_basic     ( boot_basic_s ),
 
     .dbg_sof        ( ),
     .dbg_blank      ( ),
