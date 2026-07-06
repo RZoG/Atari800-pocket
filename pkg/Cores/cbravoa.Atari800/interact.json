@@ -18,6 +18,23 @@
         "persist": true,
         "address": "0x54",
         "defaultval": 0
+      },
+      {
+        "name": "Screen position",
+        "id": 12,
+        "type": "slider_u32",
+        "enabled": true,
+        "address": "0x58",
+        "persist": true,
+        "writeonly": true,
+        "defaultval": 12,
+        "graphical": {
+          "signed": false,
+          "min": 0,
+          "max": 48,
+          "adjust_small": 1,
+          "adjust_large": 8
+        }
       }
     ],
     "messages": []

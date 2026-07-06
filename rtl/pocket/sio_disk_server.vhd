@@ -112,15 +112,6 @@ architecture rtl of sio_disk_server is
     signal sec_size_256 : std_logic;
     signal hdr_off      : unsigned(4 downto 0);   -- 16 or 0
 
-    -- loader write queue (4 deep) into storage
-    type ldq_t is array (0 to 3) of std_logic_vector(38 downto 0);
-    signal ldq : ldq_t := (others => (others => '0'));
-    signal ldq_wp, ldq_rp : unsigned(1 downto 0) := (others => '0');
-    signal ldq_cnt : unsigned(2 downto 0) := (others => '0');
-
-    -- storage arbitration
-    type owner_t is (OWN_NONE, OWN_LD, OWN_SRV);
-    signal owner : owner_t := OWN_NONE;
     signal srv_ack : std_logic;
 
     -- sector write buffer (256 bytes, collected before committing)
@@ -241,59 +232,15 @@ begin
     stat_b0 <= x"30" when sec_size_256 = '1' else x"10";
 
     ------------------------------------------------------------------------
-    -- storage arbitration with ownership lock: loader queue > server op
+    -- storage port: plain client of the wrapper-level arbiter (which also
+    -- serves the disk/cart load queues and the core's cartridge fetches)
     ------------------------------------------------------------------------
-    srv_ack <= st_ack when owner = OWN_SRV else '0';
-
-    arb : process(clk)
-        variable q : std_logic_vector(38 downto 0);
-    begin
-        if rising_edge(clk) then
-            if ld_en = '1' and ldq_cnt /= 4 then
-                ldq(to_integer(ldq_wp)) <= ld_addr & ld_data;   -- 23 + 16 = 39 bits
-                ldq_wp <= ldq_wp + 1;
-            end if;
-
-            case owner is
-            when OWN_NONE =>
-                st_req <= '0';
-                if ldq_cnt /= 0 then
-                    q := ldq(to_integer(ldq_rp));
-                    st_req   <= '1';
-                    st_we    <= '1';
-                    st_addr  <= q(37 downto 16);   -- word address (21:0 of 23)
-                    st_wdata <= q(15 downto 0);
-                    st_be    <= "11";
-                    owner    <= OWN_LD;
-                elsif srq = '1' then
-                    st_req   <= '1';
-                    st_we    <= swe;
-                    st_addr  <= saddr;
-                    st_wdata <= swdata;
-                    st_be    <= sbe;
-                    owner    <= OWN_SRV;
-                end if;
-            when OWN_LD =>
-                if st_ack = '1' then
-                    st_req <= '0';
-                    ldq_rp <= ldq_rp + 1;
-                    owner  <= OWN_NONE;
-                end if;
-            when OWN_SRV =>
-                if st_ack = '1' then
-                    st_req <= '0';
-                    owner  <= OWN_NONE;
-                end if;
-            end case;
-
-            -- queue count (single process for wp/rp coherence)
-            if (ld_en = '1' and ldq_cnt /= 4) and not (owner = OWN_LD and st_ack = '1') then
-                ldq_cnt <= ldq_cnt + 1;
-            elsif not (ld_en = '1' and ldq_cnt /= 4) and (owner = OWN_LD and st_ack = '1') then
-                ldq_cnt <= ldq_cnt - 1;
-            end if;
-        end if;
-    end process;
+    st_req   <= srq;
+    st_we    <= swe;
+    st_addr  <= saddr;
+    st_wdata <= swdata;
+    st_be    <= sbe;
+    srv_ack  <= st_ack;
 
     ------------------------------------------------------------------------
     -- main FSM

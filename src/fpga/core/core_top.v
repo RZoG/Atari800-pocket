@@ -320,6 +320,8 @@ end
     wire            soft_reset_arm = (arm_stretch != 0);   // 28.7 MHz sampler:
     reg             disk_boot_arm = 0;                     // stretch to ~8 cycles
     reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
+    reg  [7:0]      h_pos = 8'd12;      // capture-skip pixels (picture moves left);
+                                        // 12 = centered (hardware-tuned on the Pocket)
 always @(posedge clk_74a) begin
     if(arm_stretch != 0)
         arm_stretch <= arm_stretch - 1'b1;
@@ -332,6 +334,9 @@ always @(posedge clk_74a) begin
         end
         32'h00000054: begin
             boot_basic <= bridge_wr_data[0];    // "Boot to BASIC" check
+        end
+        32'h00000058: begin
+            h_pos <= bridge_wr_data[7:0];       // "Screen position" slider
         end
         endcase
     end
@@ -612,14 +617,14 @@ data_loader #(
 );
 
     wire        cart_wr;
-    wire [16:0] cart_addr;
-    wire [7:0]  cart_data;
+    wire [23:0] cart_addr;
+    wire [15:0] cart_data;
 
 data_loader #(
     .ADDRESS_MASK_UPPER_4       ( 4'h3 ),
-    .ADDRESS_SIZE               ( 17 ),
-    .WRITE_MEM_CLOCK_DELAY      ( 4 ),
-    .OUTPUT_WORD_SIZE           ( 1 )
+    .ADDRESS_SIZE               ( 24 ),
+    .WRITE_MEM_CLOCK_DELAY      ( 10 ),
+    .OUTPUT_WORD_SIZE           ( 2 )
 ) dl_cart (
     .clk_74a            ( clk_74a ),
     .clk_memory         ( clk_core ),
@@ -640,7 +645,7 @@ data_loader #(
     reg  [16:0] loader_addr;
     reg  [7:0]  loader_data;
 always @(posedge clk_core) begin
-    loader_en <= os_wr | basic_wr | cart_wr;
+    loader_en <= os_wr | basic_wr;
     if(os_wr) begin
         loader_region <= 2'b00;
         loader_addr   <= os_addr;
@@ -649,10 +654,6 @@ always @(posedge clk_core) begin
         loader_region <= 2'b01;
         loader_addr   <= basic_addr;
         loader_data   <= basic_data;
-    end else if(cart_wr) begin
-        loader_region <= 2'b10;
-        loader_addr   <= cart_addr;
-        loader_data   <= cart_data;
     end
 end
 
@@ -854,6 +855,8 @@ synch_3 #(.WIDTH(32)) s06(cont2_key, cont2_key_s, clk_core);
 
     wire boot_basic_s;
 synch_3 s07(boot_basic, boot_basic_s, clk_core);
+    wire [7:0] h_pos_s;
+synch_3 #(.WIDTH(8)) s10(h_pos, h_pos_s, clk_core);
 
     wire consol_start  = cont1_key_s[15];    // Start button
     wire consol_select = cont1_key_s[14];    // Select button
@@ -902,6 +905,12 @@ atari800_pocket atari (
     .disk_ld_en     ( disk_wr ),
     .disk_ld_addr   ( disk_waddr[23:1] ),
     .disk_ld_data   ( disk_wdata ),
+
+    .cart_ld_en     ( cart_wr ),
+    .cart_ld_addr   ( cart_addr[23:1] ),
+    .cart_ld_data   ( cart_data ),
+
+    .h_pos          ( h_pos_s ),
 
     .disk_size      ( disk_size_74 ),
     .disk_size_tog  ( disk_size_tog_s ),

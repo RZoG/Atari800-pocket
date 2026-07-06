@@ -80,6 +80,15 @@ port (
     disk_ld_addr : in std_logic_vector(22 downto 0);  -- 16-bit word address
     disk_ld_data : in std_logic_vector(15 downto 0);
 
+    -- cartridge load stream (16-bit words; stored in PSRAM at +0x400000)
+    cart_ld_en   : in std_logic;
+    cart_ld_addr : in std_logic_vector(22 downto 0);
+    cart_ld_data : in std_logic_vector(15 downto 0);
+
+    -- horizontal picture position: skip this many leading active pixels
+    -- per captured line (live from the interact slider)
+    h_pos : in std_logic_vector(7 downto 0);
+
     -- exact disk file size (from APF datatable; latch on toggle change)
     disk_size     : in std_logic_vector(23 downto 0);
     disk_size_tog : in std_logic;
@@ -138,8 +147,8 @@ architecture rtl of atari800_pocket is
     -- byte-lane BRAM banks (single write port per lane; loader muxed in
     -- during reset). Word-indexed, 4 lanes of 8 bits.
     type ram_lane_t   is array (0 to 32767) of std_logic_vector(7 downto 0); -- 128 KB
-    -- os_lane_t (16 KB) / basic_lane_t (8 KB) come from default_roms_pkg
-    type cart_lane_t  is array (0 to 16383) of std_logic_vector(7 downto 0); -- 64 KB
+    -- os_lane_t (16 KB) / basic_lane_t (8 KB) come from default_roms_pkg;
+    -- the cartridge lives in PSRAM (4 MB window) since v0.4
     -- explicit zero init: matches hardware BRAM power-up AND keeps GHDL from
     -- reading 'U' (the OS warm-start signature check reads RAM before writing
     -- it; 'U' comparisons silently corrupt the branch flags in simulation)
@@ -157,23 +166,45 @@ architecture rtl of atari800_pocket is
     signal basic1 : basic_lane_t := DEFAULT_BASIC_LANE1;
     signal basic2 : basic_lane_t := DEFAULT_BASIC_LANE2;
     signal basic3 : basic_lane_t := DEFAULT_BASIC_LANE3;
-    signal cart0 : cart_lane_t := (others => (others => '0'));
-    signal cart1 : cart_lane_t := (others => (others => '0'));
-    signal cart2 : cart_lane_t := (others => (others => '0'));
-    signal cart3 : cart_lane_t := (others => (others => '0'));
 
     -- registered read data per bank (lane-wide)
-    signal ram_q, os_q, basic_q, cart_q : std_logic_vector(31 downto 0);
+    signal ram_q, os_q, basic_q : std_logic_vector(31 downto 0);
+    signal cart_q : std_logic_vector(31 downto 0);   -- {psram_word, psram_word}
     signal mem_word : std_logic_vector(31 downto 0);
+
+    -- memory-server cartridge access via PSRAM (arbiter client 0)
+    signal crt_req, crt_we : std_logic := '0';
+    signal crt_addr  : std_logic_vector(21 downto 0) := (others => '0');
+    signal crt_wdata : std_logic_vector(15 downto 0) := (others => '0');
+    signal crt_be    : std_logic_vector(1 downto 0) := "11";
+    signal crt_ack   : std_logic;
+
+    -- load-stream queues into PSRAM (clients 1/2): {waddr22, wdata16}
+    type ldq_t is array (0 to 3) of std_logic_vector(37 downto 0);
+    signal dq  : ldq_t := (others => (others => '0'));
+    signal dq_wp, dq_rp : unsigned(1 downto 0) := (others => '0');
+    signal dq_cnt : unsigned(2 downto 0) := (others => '0');
+    signal cq  : ldq_t := (others => (others => '0'));
+    signal cq_wp, cq_rp : unsigned(1 downto 0) := (others => '0');
+    signal cq_cnt : unsigned(2 downto 0) := (others => '0');
+
+    -- sio server storage client (client 3)
+    signal sio_req, sio_we, sio_ack : std_logic;
+    signal sio_saddr  : std_logic_vector(21 downto 0);
+    signal sio_swdata : std_logic_vector(15 downto 0);
+    signal sio_sbe    : std_logic_vector(1 downto 0);
+
+    type owner_t is (OWN_NONE, OWN_CRT, OWN_DQ, OWN_CQ, OWN_SIO);
+    signal owner : owner_t := OWN_NONE;
 
     -- bank select of the in-flight transaction
     signal sel_ram, sel_os, sel_basic, sel_cart : std_logic;
 
-    -- cartridge stream parser
-    signal cart_hdr        : std_logic_vector(31 downto 0) := (others => '0'); -- bytes 0..3
-    signal cart_car_type   : unsigned(7 downto 0) := (others => '0');          -- byte 7
+    -- cartridge stream parser (16-bit words: [7:0]=even byte, [15:8]=odd)
+    signal cart_w0, cart_w1 : std_logic_vector(15 downto 0) := (others => '0');
+    signal cart_car_type   : unsigned(7 downto 0) := (others => '0');  -- CAR byte 7
     signal cart_is_car     : std_logic := '0';
-    signal cart_max_addr   : unsigned(16 downto 0) := (others => '0');
+    signal cart_max_word   : unsigned(22 downto 0) := (others => '0');
     signal cart_seen_data  : std_logic := '0';
     signal cart_mode       : std_logic_vector(7 downto 0) := (others => '0');
 
@@ -187,7 +218,17 @@ architecture rtl of atari800_pocket is
     signal de_in            : std_logic;
     signal de_d, sof_d      : std_logic := '0';
     signal wcol             : unsigned(8 downto 0) := (others => '0');
+    signal acol             : unsigned(9 downto 0) := (others => '0');
     signal wrow             : unsigned(7 downto 0) := (others => '0');
+    signal h_off_s          : unsigned(7 downto 0) := (others => '0');
+
+    -- on-screen activity indicators (Tang scandoubler pattern): "D" block
+    -- while the disk server transfers, "S" block while a command frame is
+    -- on the SIO bus; stretched so single sectors stay visible
+    signal d_stretch : unsigned(22 downto 0) := (others => '0');  -- ~0.29 s
+    signal s_stretch : unsigned(21 downto 0) := (others => '0');  -- ~0.15 s
+    signal d_on, s_on : std_logic;
+    signal disk_act_i : std_logic;
     signal lb_we            : std_logic := '0';
     signal lb_waddr         : unsigned(11 downto 0) := (others => '0');
     signal lb_wdata         : std_logic_vector(7 downto 0) := (others => '0');
@@ -238,25 +279,58 @@ architecture rtl of atari800_pocket is
 
     function car_mode_lut(t : unsigned(7 downto 0)) return std_logic_vector is
     begin
-        -- CAR type -> core emulated_cartridge_select (subset that fits the
-        -- 64 KB v1 window; mirrors firmware car_type_map)
+        -- CAR type -> core emulated_cartridge_select (full firmware
+        -- car_type_map; the PSRAM window supports carts up to 4 MB)
         case to_integer(t) is
-            when 1      => return x"01"; -- standard 8K
-            when 2      => return x"21"; -- standard 16K
-            when 8      => return x"0D"; -- Williams 64K
-            when 11     => return x"08"; -- SpartaDOS X 64K
-            when 12     => return x"30"; -- XEGS 32K
-            when 13     => return x"31"; -- XEGS 64K
-            when 15     => return x"04"; -- OSS one chip 16K
-            when 21     => return x"14"; -- right slot 8K
-            when 26     => return x"28"; -- MegaCart 16K
-            when 27     => return x"29"; -- MegaCart 32K
-            when 28     => return x"2A"; -- MegaCart 64K
-            when 33     => return x"38"; -- switchable XEGS 32K
-            when 34     => return x"39"; -- switchable XEGS 64K
-            when 39     => return x"40"; -- Phoenix 8K
-            when 44     => return x"0B"; -- OSS 8K
+            when 1   => return x"01";  when 2   => return x"21";
+            when 8   => return x"0D";  when 9   => return x"0B";
+            when 10  => return x"0A";  when 11  => return x"08";
+            when 12  => return x"30";  when 13  => return x"31";
+            when 14  => return x"32";  when 15  => return x"04";
+            when 17  => return x"0C";  when 21  => return x"14";
+            when 22  => return x"0E";  when 23  => return x"33";
+            when 24  => return x"34";  when 25  => return x"35";
+            when 26  => return x"28";  when 27  => return x"29";
+            when 28  => return x"2A";  when 29  => return x"2B";
+            when 30  => return x"2C";  when 31  => return x"2D";
+            when 32  => return x"2E";  when 33  => return x"38";
+            when 34  => return x"39";  when 35  => return x"3A";
+            when 36  => return x"3B";  when 37  => return x"3C";
+            when 38  => return x"3D";  when 39  => return x"40";
+            when 40  => return x"23";  when 41  => return x"02";
+            when 42  => return x"03";  when 43  => return x"09";
+            when 44  => return x"05";  when 45  => return x"06";
+            when 46  => return x"12";  when 50  => return x"45";
+            when 51  => return x"46";  when 52  => return x"47";
+            when 54  => return x"24";  when 55  => return x"25";
+            when 56  => return x"26";  when 57  => return x"16";
+            when 58  => return x"17";  when 59  => return x"15";
+            when 60  => return x"13";  when 63  => return x"20";
+            when 64  => return x"2F";  when 69  => return x"48";
+            when 70  => return x"49";  when 75  => return x"10";
             when others => return x"00"; -- unsupported -> no cart
+        end case;
+    end function;
+
+    -- 5x7 glyphs for the activity blocks (row 0 = top; bit 4 = leftmost)
+    function glyph_D(r : unsigned(2 downto 0)) return std_logic_vector is
+    begin
+        case to_integer(r) is
+            when 0      => return "11110";
+            when 6      => return "11110";
+            when others => return "10001";
+        end case;
+    end function;
+    function glyph_S(r : unsigned(2 downto 0)) return std_logic_vector is
+    begin
+        case to_integer(r) is
+            when 0 => return "01110";
+            when 1 => return "10001";
+            when 2 => return "10000";
+            when 3 => return "01110";
+            when 4 => return "00001";
+            when 5 => return "10001";
+            when others => return "01110";
         end case;
     end function;
 
@@ -311,6 +385,32 @@ begin
                     mreq_wmask   <= wmask;
                     mreq_stage   <= "000";
                 end if;
+            elsif sel_cart = '1' then
+                -- cartridge window: single 16-bit PSRAM access (all core
+                -- fetches are 8-bit wide; the byte shifter picks the lane)
+                if crt_req = '0' and mreq_stage = "000" then
+                    crt_req   <= '1';
+                    crt_we    <= mreq_write;
+                    crt_addr  <= std_logic_vector(unsigned(mreq_addr(21 downto 1)) + to_unsigned(2097152, 22)); -- +0x200000 words
+                    crt_wdata <= mreq_wdata(15 downto 0);
+                    if mreq_write = '0' then
+                        crt_be <= "11";
+                    elsif mreq_addr(0) = '1' then
+                        crt_be <= "10";
+                    else
+                        crt_be <= "01";
+                    end if;
+                    mreq_stage <= "001";
+                elsif crt_ack = '1' then
+                    crt_req <= '0';
+                    cart_q  <= st_rdata & st_rdata;
+                    mreq_stage <= "010";
+                elsif mreq_stage = "010" then
+                    sdram_complete <= '1';
+                    mreq_pending   <= '0';
+                else
+                    mreq_stage <= mreq_stage;   -- waiting for the arbiter
+                end if;
             else
                 mreq_stage <= mreq_stage + 1;
                 -- deliver at ~6 cycles to match the SDRAM controller timing
@@ -351,7 +451,7 @@ begin
         variable widx_ram   : integer range 0 to 32767;
         variable widx_os    : integer range 0 to 4095;
         variable widx_basic : integer range 0 to 2047;
-        variable widx_cart  : integer range 0 to 16383;
+
         variable lane       : integer range 0 to 3;
         variable l_addr_eff : unsigned(16 downto 0);
         variable l_write    : std_logic;
@@ -361,9 +461,6 @@ begin
             -- during-reset loader write (byte lane from stream address)
             l_write    := loader_en and not reset_n;
             l_addr_eff := unsigned(loader_addr);
-            if loader_region = "10" and cart_is_car = '1' then
-                l_addr_eff := unsigned(loader_addr) - 16;   -- strip CAR header
-            end if;
 
             -- main RAM
             if cold_wr = '1' then
@@ -412,30 +509,7 @@ begin
             basic_q(23 downto 16) <= basic2(to_integer(unsigned(mreq_addr(12 downto 2))));
             basic_q(31 downto 24) <= basic3(to_integer(unsigned(mreq_addr(12 downto 2))));
 
-            -- cartridge: loader region 10 writes (CAR header stripped); the
-            -- core also writes for bank-switch mappers with RAM (rare; allow)
-            if l_write = '1' and loader_region = "10" then
-                if cart_is_car = '0' or unsigned(loader_addr) >= 16 then
-                    widx_cart := to_integer(l_addr_eff(15 downto 2));
-                    lane      := to_integer(l_addr_eff(1 downto 0));
-                    case lane is
-                        when 0 => cart0(widx_cart) <= loader_data;
-                        when 1 => cart1(widx_cart) <= loader_data;
-                        when 2 => cart2(widx_cart) <= loader_data;
-                        when 3 => cart3(widx_cart) <= loader_data;
-                    end case;
-                end if;
-            elsif core_wr = '1' and sel_cart = '1' and mreq_stage = "000" then
-                widx_cart := to_integer(unsigned(mreq_addr(15 downto 2)));
-                if mreq_wmask(0) = '1' then cart0(widx_cart) <= mreq_wdata(7 downto 0);   end if;
-                if mreq_wmask(1) = '1' then cart1(widx_cart) <= mreq_wdata(15 downto 8);  end if;
-                if mreq_wmask(2) = '1' then cart2(widx_cart) <= mreq_wdata(23 downto 16); end if;
-                if mreq_wmask(3) = '1' then cart3(widx_cart) <= mreq_wdata(31 downto 24); end if;
-            end if;
-            cart_q(7 downto 0)   <= cart0(to_integer(unsigned(mreq_addr(15 downto 2))));
-            cart_q(15 downto 8)  <= cart1(to_integer(unsigned(mreq_addr(15 downto 2))));
-            cart_q(23 downto 16) <= cart2(to_integer(unsigned(mreq_addr(15 downto 2))));
-            cart_q(31 downto 24) <= cart3(to_integer(unsigned(mreq_addr(15 downto 2))));
+            -- (cartridge moved to PSRAM; served by the storage arbiter)
         end if;
     end process;
 
@@ -443,50 +517,139 @@ begin
     -- Cartridge stream parser (clk_core, active while reset held)
     ------------------------------------------------------------------------
     cart_parse : process(clk_core)
-        variable a : unsigned(16 downto 0);
     begin
         if rising_edge(clk_core) then
-            if (loader_en and not reset_n) = '1' and loader_region = "10" then
-                a := unsigned(loader_addr);
+            if cart_ld_en = '1' then
                 cart_seen_data <= '1';
-                if a = 0 then
-                    -- new cart stream begins: reset parse state
-                    cart_hdr(31 downto 24) <= loader_data;
-                    cart_is_car   <= '0';
-                    cart_max_addr <= (others => '0');
-                elsif a = 1 then cart_hdr(23 downto 16) <= loader_data;
-                elsif a = 2 then cart_hdr(15 downto 8)  <= loader_data;
-                elsif a = 3 then
-                    if cart_hdr(31 downto 8) = x"434152" and loader_data = x"54" then -- "CART"
+                if unsigned(cart_ld_addr) = 0 then
+                    cart_w0 <= cart_ld_data;          -- bytes 0,1
+                    cart_is_car <= '0';
+                    cart_max_word <= (others => '0');
+                elsif unsigned(cart_ld_addr) = 1 then
+                    cart_w1 <= cart_ld_data;          -- bytes 2,3
+                    if cart_w0 = x"4143" and cart_ld_data = x"5452" then  -- "CART"
                         cart_is_car <= '1';
                     end if;
-                elsif a = 7 and cart_is_car = '1' then
-                    cart_car_type <= unsigned(loader_data);  -- type bytes 4..7 BE; types < 256
+                elsif unsigned(cart_ld_addr) = 3 and cart_is_car = '1' then
+                    cart_car_type <= unsigned(cart_ld_data(15 downto 8)); -- byte 7
                 end if;
-                if a > cart_max_addr then
-                    cart_max_addr <= a;
+                if unsigned(cart_ld_addr) > cart_max_word then
+                    cart_max_word <= unsigned(cart_ld_addr);
                 end if;
             end if;
 
             -- latch mapper mode while in reset (stable long before release)
             if reset_n = '0' then
                 if cart_seen_data = '0' then
-                    cart_mode <= x"00";                       -- no cartridge
+                    cart_mode <= x"00";               -- no cartridge
                 elsif cart_is_car = '1' then
                     cart_mode <= car_mode_lut(cart_car_type);
                 else
-                    -- raw .rom: size = max addr + 1
-                    case to_integer(cart_max_addr) is
-                        when 2047   => cart_mode <= x"16";    -- 2K
-                        when 4095   => cart_mode <= x"17";    -- 4K
-                        when 8191   => cart_mode <= x"01";    -- 8K
-                        when 16383  => cart_mode <= x"21";    -- 16K
+                    -- raw .rom: size = (max word + 1) * 2 bytes
+                    case to_integer(cart_max_word) is
+                        when 1023   => cart_mode <= x"16";    -- 2K
+                        when 2047   => cart_mode <= x"17";    -- 4K
+                        when 4095   => cart_mode <= x"01";    -- 8K
+                        when 8191   => cart_mode <= x"21";    -- 16K
                         when others => cart_mode <= x"00";
                     end case;
                 end if;
             end if;
         end if;
     end process;
+
+    ------------------------------------------------------------------------
+    -- storage (PSRAM) arbiter: cart fetches (core, tight bus window) first,
+    -- then the disk/cart load queues, then the SIO server (glacial anyway).
+    -- CAR images: data starts at byte 16 -> queue at word address - 8.
+    ------------------------------------------------------------------------
+    queues : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            if disk_ld_en = '1' and dq_cnt /= 4 then
+                dq(to_integer(dq_wp)) <= disk_ld_addr(21 downto 0) & disk_ld_data;
+                dq_wp <= dq_wp + 1;
+            end if;
+            if cart_ld_en = '1' and cq_cnt /= 4 then
+                if cart_is_car = '1' and unsigned(cart_ld_addr) >= 8 then
+                    cq(to_integer(cq_wp)) <= std_logic_vector(unsigned(cart_ld_addr(21 downto 0)) - 8) & cart_ld_data;
+                    cq_wp <= cq_wp + 1;
+                elsif cart_is_car = '0' then
+                    cq(to_integer(cq_wp)) <= cart_ld_addr(21 downto 0) & cart_ld_data;
+                    cq_wp <= cq_wp + 1;
+                end if;
+            end if;
+            -- counters (grant-side decrements live in the arbiter process via
+            -- rp; count here from both edges)
+            if (disk_ld_en = '1' and dq_cnt /= 4) and not (owner = OWN_DQ and st_ack = '1') then
+                dq_cnt <= dq_cnt + 1;
+            elsif not (disk_ld_en = '1' and dq_cnt /= 4) and (owner = OWN_DQ and st_ack = '1') then
+                dq_cnt <= dq_cnt - 1;
+            end if;
+            if (cart_ld_en = '1' and cq_cnt /= 4 and (cart_is_car = '0' or unsigned(cart_ld_addr) >= 8))
+               and not (owner = OWN_CQ and st_ack = '1') then
+                cq_cnt <= cq_cnt + 1;
+            elsif not (cart_ld_en = '1' and cq_cnt /= 4 and (cart_is_car = '0' or unsigned(cart_ld_addr) >= 8))
+               and (owner = OWN_CQ and st_ack = '1') then
+                cq_cnt <= cq_cnt - 1;
+            end if;
+        end if;
+    end process;
+
+    arb : process(clk_core)
+        variable q : std_logic_vector(37 downto 0);
+    begin
+        if rising_edge(clk_core) then
+            case owner is
+            when OWN_NONE =>
+                st_req <= '0';
+                if crt_req = '1' then
+                    st_req   <= '1';
+                    st_we    <= crt_we;
+                    st_addr  <= crt_addr;
+                    st_wdata <= crt_wdata;
+                    st_be    <= crt_be;
+                    owner    <= OWN_CRT;
+                elsif dq_cnt /= 0 then
+                    q := dq(to_integer(dq_rp));
+                    st_req   <= '1';
+                    st_we    <= '1';
+                    st_addr  <= q(37 downto 16);
+                    st_wdata <= q(15 downto 0);
+                    st_be    <= "11";
+                    owner    <= OWN_DQ;
+                elsif cq_cnt /= 0 then
+                    q := cq(to_integer(cq_rp));
+                    st_req   <= '1';
+                    st_we    <= '1';
+                    st_addr  <= std_logic_vector(unsigned(q(37 downto 16)) + to_unsigned(2097152, 22)); -- +4 MB
+                    st_wdata <= q(15 downto 0);
+                    st_be    <= "11";
+                    owner    <= OWN_CQ;
+                elsif sio_req = '1' then
+                    st_req   <= '1';
+                    st_we    <= sio_we;
+                    st_addr  <= sio_saddr;
+                    st_wdata <= sio_swdata;
+                    st_be    <= sio_sbe;
+                    owner    <= OWN_SIO;
+                end if;
+            when others =>
+                if st_ack = '1' then
+                    st_req <= '0';
+                    if owner = OWN_DQ then
+                        dq_rp <= dq_rp + 1;
+                    elsif owner = OWN_CQ then
+                        cq_rp <= cq_rp + 1;
+                    end if;
+                    owner  <= OWN_NONE;
+                end if;
+            end case;
+        end if;
+    end process;
+
+    crt_ack <= st_ack when owner = OWN_CRT else '0';
+    sio_ack <= st_ack when owner = OWN_SIO else '0';
 
     ------------------------------------------------------------------------
     -- Video: capture ring (clk_core) -> genlocked 456x262 readout (clk_vid)
@@ -500,7 +663,35 @@ begin
     dbg_mem_rdata <= sdram_do;
     dbg_mem_wdata <= mreq_wdata(7 downto 0);
 
+    -- activity flags: hold each block on screen long enough to be seen
+    act : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            if disk_act_i = '1' then
+                d_stretch <= (others => '1');
+            elsif d_stretch /= 0 then
+                d_stretch <= d_stretch - 1;
+            end if;
+            if sio_command_w = '0' then                 -- command line asserted
+                s_stretch <= (others => '1');
+            elsif s_stretch /= 0 then
+                s_stretch <= s_stretch - 1;
+            end if;
+            h_off_s <= unsigned(h_pos);                 -- quasi-static slider
+        end if;
+    end process;
+    d_on <= '1' when d_stretch /= 0 else '0';
+    s_on <= '1' when s_stretch /= 0 else '0';
+
     capture : process(clk_core)
+        -- activity blocks: 7x9 filled squares with a 5x7 glyph, bottom-left
+        -- (rows 226..234; "D" cols 8..14 green, "S" cols 18..24 white)
+        variable gby   : unsigned(7 downto 0);
+        variable grow  : unsigned(2 downto 0);
+        variable in_gy : boolean;
+        variable d_box, s_box : boolean;
+        variable dbx, sbx : unsigned(8 downto 0);
+        variable pix : std_logic_vector(7 downto 0);
     begin
         if rising_edge(clk_core) then
             de_d  <= de_in;
@@ -509,19 +700,49 @@ begin
             if (core_sof and not sof_d) = '1' then
                 wrow <= (others => '0');
                 wcol <= (others => '0');
+                acol <= (others => '0');
                 sof_tog <= not sof_tog;
             elsif (de_d and not de_in) = '1' then       -- end of active line
                 if wrow /= SRC_LINES-1 then
                     wrow <= wrow + 1;
                 end if;
                 wcol <= (others => '0');
+                acol <= (others => '0');
             elsif (core_pixce and de_in) = '1' then
-                if wcol < SRC_COLS then
-                    lb_wdata <= core_colour;
+                -- skip h_off leading pixels (horizontal position slider),
+                -- then capture SRC_COLS columns
+                if acol >= ("00" & h_off_s) and wcol < SRC_COLS then
+                    pix := core_colour;
+                    gby   := wrow - 226;
+                    grow  := gby(2 downto 0) - 1;
+                    in_gy := (gby >= 1) and (gby <= 7);
+                    d_box := d_on = '1' and wrow >= 226 and wrow <= 234
+                             and wcol >= 8 and wcol <= 14;
+                    s_box := s_on = '1' and wrow >= 226 and wrow <= 234
+                             and wcol >= 18 and wcol <= 24;
+                    if d_box then
+                        dbx := wcol - 8;
+                        pix := x"CA";                              -- green
+                        if in_gy and dbx >= 1 and dbx <= 5 then
+                            if glyph_D(grow)(to_integer(dbx) - 1) = '1' then
+                                pix := x"00";                      -- ink
+                            end if;
+                        end if;
+                    elsif s_box then
+                        sbx := wcol - 18;
+                        pix := x"0F";                              -- white
+                        if in_gy and sbx >= 1 and sbx <= 5 then
+                            if glyph_S(grow)(to_integer(sbx) - 1) = '1' then
+                                pix := x"00";
+                            end if;
+                        end if;
+                    end if;
+                    lb_wdata <= pix;
                     lb_waddr <= wrow(2 downto 0) & wcol;
                     lb_we    <= '1';
                     wcol     <= wcol + 1;
                 end if;
+                acol <= acol + 1;
             end if;
         end if;
     end process;
@@ -707,15 +928,15 @@ begin
         size_exact => disk_size,
         size_tog   => disk_size_tog,
 
-        st_req   => st_req,
-        st_we    => st_we,
-        st_addr  => st_addr,
-        st_wdata => st_wdata,
-        st_be    => st_be,
+        st_req   => sio_req,
+        st_we    => sio_we,
+        st_addr  => sio_saddr,
+        st_wdata => sio_swdata,
+        st_be    => sio_sbe,
         st_rdata => st_rdata,
-        st_ack   => st_ack,
+        st_ack   => sio_ack,
 
-        disk_act => disk_act,
+        disk_act => disk_act_i,
 
         dbg_cmd_ready => dbg_sio_cmd_ready,
         dbg_cmd_bytes => dbg_sio_cmd_bytes,
@@ -725,6 +946,7 @@ begin
     );
     dbg_sio_mounted <= sio_mounted_i;
     disk_mounted <= sio_mounted_i(3);
+    disk_act <= disk_act_i;
     dbg_sio_lines <= sio_command_w & sio_txd_w & sio_rxd_w & enable_179;
 
     ------------------------------------------------------------------------

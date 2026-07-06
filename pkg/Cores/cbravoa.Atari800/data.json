@@ -40,7 +40,7 @@
           "rom",
           "bin"
         ],
-        "size_maximum": "0x10010",
+        "size_maximum": "0x400010",
         "address": "0x30000000"
       },
       {

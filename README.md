@@ -4,7 +4,7 @@ Atari 800XL core for the **Analogue Pocket** (openFPGA), ported from the
 [Tang Nano 20K build](https://github.com/carlosbravoa/atari800_tang_nano20k)
 of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
 
-## Status (v0.3.0 — hardware-confirmed: disks, XEX, built-in ROMs)
+## Status (v0.4.0 — hardware-confirmed: big carts, activity indicator)
 
 - v0.3 confirmed working on Pocket hardware: ATR disk games boot and play
   at authentic 19200-baud SIO speed; carts, ROMs, reset all working.
@@ -20,8 +20,13 @@ of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
 - **Console-style boot**: Option is held automatically through the boot
   window, so a cartridge starts directly and no cartridge drops into
   self-test. "Boot to BASIC" in Core Settings restores the BASIC prompt.
-- Cartridges up to 64 KB: raw `.rom` (2/4/8/16 K, mapper from size) and `.car`
-  (16-byte header parsed in RTL, common types mapped).
+- Cartridges up to 4 MB in PSRAM: raw `.rom` (2/4/8/16 K, mapper from size)
+  and `.car` (full mapper table: XEGS, MegaCart, AtariMax, OSS, Williams,
+  SpartaDOS X, ...). Hardware-confirmed small and large.
+- On-screen SIO activity: green "D" (disk transfer) / white "S" (command
+  frame) blocks, bottom-left, as on the Tang Nano build.
+- "Screen position" slider in Core Settings (live horizontal centering;
+  default 12, hardware-tuned).
 - Video: native 352x240 into the Pocket scaler at 7.171875 MHz, genlocked
   line-buffer (no frame buffer), Altirra NTSC palette.
 - Audio: POKEY 16-bit PCM over I2S (48 kHz).
@@ -33,8 +38,10 @@ of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
   magic; XEX served via the baked 6502 boot loader (sectors 1-4, 24-bit
   length patched live). Sector writes persist in PSRAM for the session.
   Disk slot re-picks do NOT reload the bitstream -> mid-game disk swap works.
-- Not yet: disk write-back to SD, PAL, RAMBO 1088 KB, >64 KB carts,
-  dual-POKEY stereo, on-screen keyboard, second drive (D2:).
+- Not yet: warp SIO (needs a SIOV-patch/DMA fast path; the Ultra-Speed
+  handshake alone wouldn't help - AltirraOS's kernel never polls for it),
+  disk write-back to SD, PAL, RAMBO 1088 KB, dual-POKEY stereo,
+  on-screen keyboard, second drive (D2:).
 
 ## Architecture
 
