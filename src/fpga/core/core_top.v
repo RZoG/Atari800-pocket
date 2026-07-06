@@ -265,18 +265,7 @@ assign port_tran_sd = 1'bz;
 assign port_tran_sd_dir = 1'b0;     // SD is input and not used
 
 // tie off the rest of the pins we are not using
-assign cram0_a = 'h0;
-assign cram0_dq = {16{1'bZ}};
-assign cram0_clk = 0;
-assign cram0_adv_n = 1;
-assign cram0_cre = 0;
-assign cram0_ce0_n = 1;
-assign cram0_ce1_n = 1;
-assign cram0_oe_n = 1;
-assign cram0_we_n = 1;
-assign cram0_ub_n = 1;
-assign cram0_lb_n = 1;
-
+// (cram0 is driven by the PSRAM controller below)
 assign cram1_a = 'h0;
 assign cram1_dq = {16{1'bZ}};
 assign cram1_clk = 0;
@@ -327,14 +316,19 @@ always @(*) begin
 end
 
 // runtime settings, latched on clk_74a from interact.json writes
-    reg             soft_reset_arm = 0;
+    reg  [3:0]      arm_stretch = 0;    // clk_74a pulses are too short for the
+    wire            soft_reset_arm = (arm_stretch != 0);   // 28.7 MHz sampler:
+    reg             disk_boot_arm = 0;                     // stretch to ~8 cycles
     reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
 always @(posedge clk_74a) begin
-    soft_reset_arm <= 0;
+    if(arm_stretch != 0)
+        arm_stretch <= arm_stretch - 1'b1;
+    if(disk_boot_arm)
+        arm_stretch <= 4'hF;
     if(bridge_wr) begin
         casex(bridge_addr)
         32'h00000050: begin
-            soft_reset_arm <= 1;    // "Reset" action in interact.json
+            arm_stretch <= 4'hF;    // "Reset" action in interact.json
         end
         32'h00000054: begin
             boot_basic <= bridge_wr_data[0];    // "Boot to BASIC" check
@@ -664,6 +658,181 @@ end
 
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// disk image loader (slot base 0x40000000): 16-bit words into PSRAM via the wrapper
+////////////////////////////////////////////////////////////////////////////////////////
+
+    wire        disk_wr;
+    wire [23:0] disk_waddr;
+    wire [15:0] disk_wdata;
+
+data_loader #(
+    .ADDRESS_MASK_UPPER_4       ( 4'h4 ),
+    .ADDRESS_SIZE               ( 24 ),
+    .WRITE_MEM_CLOCK_DELAY      ( 10 ),
+    .OUTPUT_WORD_SIZE           ( 2 )
+) dl_disk (
+    .clk_74a            ( clk_74a ),
+    .clk_memory         ( clk_core ),
+
+    .bridge_wr          ( bridge_wr ),
+    .bridge_endian_little ( bridge_endian_little ),
+    .bridge_addr        ( bridge_addr ),
+    .bridge_wr_data     ( bridge_wr_data ),
+
+    .write_en           ( disk_wr ),
+    .write_addr         ( disk_waddr ),
+    .write_data         ( disk_wdata )
+);
+
+////////////////////////////////////////////////////////////////////////////////////////
+// disk slot size: on dataslot_update (re-pick) take the size directly; after the
+// initial load (allcomplete) poll the datatable (registered addr AND output = the
+// value arrives 2 reads later; sizes may populate late, so retry for ~2 s).
+// slot index 3 (position in data.json) -> datatable address 3*2+1 = 7.
+////////////////////////////////////////////////////////////////////////////////////////
+
+    reg  [9:0]  datatable_addr_r = 10'd7;
+    assign datatable_addr = datatable_addr_r;
+    assign datatable_wren = 1'b0;
+    assign datatable_data = 32'h0;
+
+    wire [3:0]  sio_mounted;
+    wire        disk_mounted_74;
+synch_3 s09(sio_mounted[3], disk_mounted_74, clk_74a);
+
+    reg  [23:0] disk_size_74 = 0;
+    reg         disk_size_tog_74 = 0;
+    reg         allcomplete_d = 0;
+    reg  [4:0]  dt_tries = 0;
+    reg  [21:0] dt_wait = 0;      // ~56 ms between tries at 74.25 MHz
+    reg  [1:0]  dt_lat = 0;
+
+always @(posedge clk_74a) begin
+    allcomplete_d <= dataslot_allcomplete;
+    dt_lat <= {dt_lat[0], 1'b0};
+    disk_boot_arm <= 0;
+
+    if(dataslot_update && dataslot_update_id == 16'd3) begin
+        disk_size_74     <= dataslot_update_size[23:0];
+        disk_size_tog_74 <= ~disk_size_tog_74;
+        dt_tries <= 0;
+        // first disk mounted into a running machine: cold-boot it so the OS
+        // runs its disk boot. A disk picked while one is mounted is a hot
+        // swap (multi-disk games) and must NOT reset.
+        if(!disk_mounted_74)
+            disk_boot_arm <= 1;
+    end else if(dataslot_allcomplete && ~allcomplete_d) begin
+        dt_tries <= 5'd20;         // start the poll sequence
+        dt_wait  <= 22'd4;
+    end else if(dt_tries != 0) begin
+        if(dt_wait != 0) begin
+            dt_wait <= dt_wait - 1'b1;
+            if(dt_wait == 22'd2)
+                dt_lat <= 2'b01;   // addr has been stable; latch pipeline
+        end else begin
+            // datatable_q now reflects address 7 (2-cycle read latency covered
+            // by the long wait); accept a nonzero size, else retry
+            if(datatable_q[23:0] != 0) begin
+                disk_size_74     <= datatable_q[23:0];
+                disk_size_tog_74 <= ~disk_size_tog_74;
+                dt_tries <= 0;
+            end else begin
+                dt_tries <= dt_tries - 1'b1;
+                dt_wait  <= 22'h3FFFFF;   // ~56 ms
+            end
+        end
+    end
+end
+
+    wire disk_size_tog_s;
+synch_3 s08(disk_size_tog_74, disk_size_tog_s, clk_core);
+
+////////////////////////////////////////////////////////////////////////////////////////
+// PSRAM (cram0): backs the disk image. Single client (the wrapper's storage port).
+////////////////////////////////////////////////////////////////////////////////////////
+
+    wire        st_req, st_we;
+    wire [21:0] st_addr;
+    wire [15:0] st_wdata;
+    wire [1:0]  st_be;
+    reg  [15:0] st_rdata;
+    reg         st_ack;
+
+    wire        ps_busy, ps_read_avail;
+    wire [15:0] ps_data_out;
+    reg         ps_write_en, ps_read_en;
+
+    reg  [1:0]  ps_st = 0;   // 0 idle, 1 wait-write, 2 wait-read
+
+always @(posedge clk_core) begin
+    ps_write_en <= 0;
+    ps_read_en  <= 0;
+    st_ack      <= 0;
+
+    case(ps_st)
+    2'd0: begin
+        if(st_req && !ps_busy && !st_ack) begin
+            if(st_we) begin
+                ps_write_en <= 1;
+                ps_st <= 2'd1;
+            end else begin
+                ps_read_en <= 1;
+                ps_st <= 2'd2;
+            end
+        end
+    end
+    2'd1: begin
+        // write: controller raises busy then drops it when finished
+        if(!ps_busy && !ps_write_en) begin
+            st_ack <= 1;
+            ps_st  <= 2'd0;
+        end
+    end
+    2'd2: begin
+        if(ps_read_avail) begin
+            st_rdata <= ps_data_out;
+            st_ack   <= 1;
+            ps_st    <= 2'd0;
+        end
+    end
+    default: ps_st <= 2'd0;
+    endcase
+end
+
+psram #(
+    .CLOCK_SPEED    ( 28.6875 )
+) disk_psram (
+    .clk            ( clk_core ),
+
+    .bank_sel       ( 1'b0 ),
+    .addr           ( st_addr ),
+
+    .write_en       ( ps_write_en ),
+    .data_in        ( st_wdata ),
+    .write_high_byte( st_be[1] ),
+    .write_low_byte ( st_be[0] ),
+
+    .read_en        ( ps_read_en ),
+    .read_avail     ( ps_read_avail ),
+    .data_out       ( ps_data_out ),
+
+    .busy           ( ps_busy ),
+
+    .cram_a         ( cram0_a ),
+    .cram_dq        ( cram0_dq ),
+    .cram_wait      ( cram0_wait ),
+    .cram_clk       ( cram0_clk ),
+    .cram_adv_n     ( cram0_adv_n ),
+    .cram_cre       ( cram0_cre ),
+    .cram_ce0_n     ( cram0_ce0_n ),
+    .cram_ce1_n     ( cram0_ce1_n ),
+    .cram_oe_n      ( cram0_oe_n ),
+    .cram_we_n      ( cram0_we_n ),
+    .cram_ub_n      ( cram0_ub_n ),
+    .cram_lb_n      ( cram0_lb_n )
+);
+
+////////////////////////////////////////////////////////////////////////////////////////
 // input mapping (Pocket pad -> Atari joystick 1/2 + console keys + two virtual keys)
 ////////////////////////////////////////////////////////////////////////////////////////
 
@@ -730,6 +899,29 @@ atari800_pocket atari (
     .key_space      ( key_space ),
     .boot_basic     ( boot_basic_s ),
 
+    .disk_ld_en     ( disk_wr ),
+    .disk_ld_addr   ( disk_waddr[23:1] ),
+    .disk_ld_data   ( disk_wdata ),
+
+    .disk_size      ( disk_size_74 ),
+    .disk_size_tog  ( disk_size_tog_s ),
+
+    .st_req         ( st_req ),
+    .st_we          ( st_we ),
+    .st_addr        ( st_addr ),
+    .st_wdata       ( st_wdata ),
+    .st_be          ( st_be ),
+    .st_rdata       ( st_rdata ),
+    .st_ack         ( st_ack ),
+
+    .disk_act       ( ),
+
+    .dbg_sio_cmd_ready ( ),
+    .dbg_sio_cmd_bytes ( ),
+    .dbg_sio_tx_pulse  ( ),
+    .dbg_sio_tx_data   ( ),
+    .dbg_sio_mounted   ( sio_mounted ),
+    .dbg_sio_lines     ( ),
     .dbg_sof        ( ),
     .dbg_blank      ( ),
     .dbg_mem_done   ( ),

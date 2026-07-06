@@ -75,9 +75,35 @@ port (
                                                       -- cart boots directly, no
                                                       -- cart drops into self-test
 
+    -- disk image load stream (16-bit words from the disk data_loader)
+    disk_ld_en   : in std_logic;
+    disk_ld_addr : in std_logic_vector(22 downto 0);  -- 16-bit word address
+    disk_ld_data : in std_logic_vector(15 downto 0);
+
+    -- exact disk file size (from APF datatable; latch on toggle change)
+    disk_size     : in std_logic_vector(23 downto 0);
+    disk_size_tog : in std_logic;
+
+    -- disk storage port (PSRAM in core_top; behavioral model in sim)
+    st_req   : out std_logic;
+    st_we    : out std_logic;
+    st_addr  : out std_logic_vector(21 downto 0);
+    st_wdata : out std_logic_vector(15 downto 0);
+    st_be    : out std_logic_vector(1 downto 0);
+    st_rdata : in  std_logic_vector(15 downto 0);
+    st_ack   : in  std_logic;
+
+    disk_act : out std_logic;
+
     -- debug taps (for the simulation testbench; unconnected in synthesis)
     dbg_sof       : out std_logic;
     dbg_blank     : out std_logic;
+    dbg_sio_cmd_ready : out std_logic;
+    dbg_sio_cmd_bytes : out std_logic_vector(39 downto 0);
+    dbg_sio_tx_pulse  : out std_logic;
+    dbg_sio_tx_data   : out std_logic_vector(7 downto 0);
+    dbg_sio_mounted   : out std_logic_vector(3 downto 0);
+    dbg_sio_lines     : out std_logic_vector(3 downto 0);  -- cmd,txd,rxd,e179
     dbg_mem_done  : out std_logic;                      -- complete pulse
     dbg_mem_addr  : out std_logic_vector(24 downto 0);  -- latched address
     dbg_mem_write : out std_logic;
@@ -106,14 +132,21 @@ architecture rtl of atari800_pocket is
     signal mreq_addr    : std_logic_vector(24 downto 0) := (others => '0');
     signal mreq_wdata   : std_logic_vector(31 downto 0) := (others => '0');
     signal mreq_wmask   : std_logic_vector(3 downto 0)  := (others => '0');
-    signal mreq_stage   : unsigned(1 downto 0) := "00";
+    signal mreq_stage   : unsigned(2 downto 0) := "000";
+    signal mreq_queued  : std_logic := '0';
 
     -- byte-lane BRAM banks (single write port per lane; loader muxed in
     -- during reset). Word-indexed, 4 lanes of 8 bits.
     type ram_lane_t   is array (0 to 32767) of std_logic_vector(7 downto 0); -- 128 KB
     -- os_lane_t (16 KB) / basic_lane_t (8 KB) come from default_roms_pkg
     type cart_lane_t  is array (0 to 16383) of std_logic_vector(7 downto 0); -- 64 KB
-    signal ram0, ram1, ram2, ram3 : ram_lane_t;
+    -- explicit zero init: matches hardware BRAM power-up AND keeps GHDL from
+    -- reading 'U' (the OS warm-start signature check reads RAM before writing
+    -- it; 'U' comparisons silently corrupt the branch flags in simulation)
+    signal ram0 : ram_lane_t := (others => (others => '0'));
+    signal ram1 : ram_lane_t := (others => (others => '0'));
+    signal ram2 : ram_lane_t := (others => (others => '0'));
+    signal ram3 : ram_lane_t := (others => (others => '0'));
     -- OS/BASIC power up holding AltirraOS-XL / Altirra BASIC so the core
     -- boots with no SD files; the optional data slots overwrite them.
     signal os0    : os_lane_t    := DEFAULT_OS_LANE0;
@@ -124,7 +157,10 @@ architecture rtl of atari800_pocket is
     signal basic1 : basic_lane_t := DEFAULT_BASIC_LANE1;
     signal basic2 : basic_lane_t := DEFAULT_BASIC_LANE2;
     signal basic3 : basic_lane_t := DEFAULT_BASIC_LANE3;
-    signal cart0, cart1, cart2, cart3 : cart_lane_t;
+    signal cart0 : cart_lane_t := (others => (others => '0'));
+    signal cart1 : cart_lane_t := (others => (others => '0'));
+    signal cart2 : cart_lane_t := (others => (others => '0'));
+    signal cart3 : cart_lane_t := (others => (others => '0'));
 
     -- registered read data per bank (lane-wide)
     signal ram_q, os_q, basic_q, cart_q : std_logic_vector(31 downto 0);
@@ -182,10 +218,23 @@ architecture rtl of atari800_pocket is
     signal keyboard_response : std_logic_vector(1 downto 0);
     signal vkeys : std_logic_vector(63 downto 0) := (others => '0');
 
+    -- SIO wiring core <-> disk server
+    signal sio_command_w, sio_txd_w, sio_clock_w, sio_rxd_w : std_logic;
+    signal enable_179 : std_logic;
+
     -- boot-window Option injection (~0.58 s at 28.6875 MHz; the OS samples
     -- Option once, early in the cold-start sequence)
     signal boot_opt_cnt : unsigned(23 downto 0) := (others => '1');
     signal consol_option_eff : std_logic;
+    signal disk_mounted : std_logic;
+    signal cart_present : std_logic;
+    signal sio_mounted_i : std_logic_vector(3 downto 0);
+
+    -- cold-boot poke: write COLDST ($0244) = 1 while reset is held so every
+    -- reset is a true cold start (the OS's warm path skips the disk boot)
+    signal cold_cnt  : unsigned(4 downto 0) := (others => '0');
+    signal cold_wr   : std_logic := '0';
+    signal reset_n_d : std_logic := '0';
 
     function car_mode_lut(t : unsigned(7 downto 0)) return std_logic_vector is
     begin
@@ -225,10 +274,17 @@ begin
     begin
         if rising_edge(clk_core) then
             sdram_complete <= '0';
-            mreq_stage <= "00";
+
+            -- latch a request pulse that lands while a transaction is in
+            -- flight (the decoder pulses for exactly one cycle; tang_top
+            -- learned the hard way that dropping it deadlocks the 6502)
+            if (sdram_request and reset_n) = '1' and mreq_pending = '1' then
+                mreq_queued <= '1';
+            end if;
 
             if mreq_pending = '0' then
-                if (sdram_request and reset_n) = '1' then
+                if (sdram_request and reset_n) = '1' or mreq_queued = '1' then
+                    mreq_queued <= '0';
                     if sdram_we32 = '1' then
                         wmask := "1111";
                         wdata := sdram_di;
@@ -253,12 +309,13 @@ begin
                     mreq_addr    <= sdram_addr;
                     mreq_wdata   <= wdata;
                     mreq_wmask   <= wmask;
-                    mreq_stage   <= "00";
+                    mreq_stage   <= "000";
                 end if;
             else
                 mreq_stage <= mreq_stage + 1;
-                if mreq_stage = "01" then
-                    -- BRAM q registered last cycle; deliver
+                -- deliver at ~6 cycles to match the SDRAM controller timing
+                -- the core was proven against on the Tang Nano
+                if mreq_stage = "100" then
                     sdram_complete <= '1';
                     mreq_pending   <= '0';
                 end if;
@@ -309,7 +366,9 @@ begin
             end if;
 
             -- main RAM
-            if core_wr = '1' and sel_ram = '1' and mreq_stage = "00" then
+            if cold_wr = '1' then
+                ram0(145) <= x"01";      -- COLDST $0244 = word 0x91 lane 0
+            elsif core_wr = '1' and sel_ram = '1' and mreq_stage = "000" then
                 widx_ram := to_integer(unsigned(mreq_addr(16 downto 2)));
                 if mreq_wmask(0) = '1' then ram0(widx_ram) <= mreq_wdata(7 downto 0);   end if;
                 if mreq_wmask(1) = '1' then ram1(widx_ram) <= mreq_wdata(15 downto 8);  end if;
@@ -366,7 +425,7 @@ begin
                         when 3 => cart3(widx_cart) <= loader_data;
                     end case;
                 end if;
-            elsif core_wr = '1' and sel_cart = '1' and mreq_stage = "00" then
+            elsif core_wr = '1' and sel_cart = '1' and mreq_stage = "000" then
                 widx_cart := to_integer(unsigned(mreq_addr(15 downto 2)));
                 if mreq_wmask(0) = '1' then cart0(widx_cart) <= mreq_wdata(7 downto 0);   end if;
                 if mreq_wmask(1) = '1' then cart1(widx_cart) <= mreq_wdata(15 downto 8);  end if;
@@ -578,6 +637,26 @@ begin
     keyboard_response(1) <= '1';  -- no shift/control/break
 
     ------------------------------------------------------------------------
+    -- COLDST poke on every reset assertion (RAM port is free: the core is
+    -- held and the ROM/cart loaders never touch main RAM)
+    ------------------------------------------------------------------------
+    cold_poke : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            reset_n_d <= reset_n;
+            cold_wr <= '0';
+            if reset_n = '0' and reset_n_d = '1' then
+                cold_cnt <= (others => '1');
+            elsif cold_cnt /= 0 then
+                cold_cnt <= cold_cnt - 1;
+                if cold_cnt = 1 then
+                    cold_wr <= '1';
+                end if;
+            end if;
+        end if;
+    end process;
+
+    ------------------------------------------------------------------------
     -- Boot behaviour: with boot_basic = '0', hold CONSOL_OPTION for the boot
     -- window after every reset so the XL OS disables BASIC (self-test when
     -- no cartridge, direct cart start otherwise). The user's own Option
@@ -594,9 +673,59 @@ begin
         end if;
     end process;
 
+    -- Suppress the Option hold when a disk is mounted with no cartridge:
+    -- BASIC must stay mapped for AltirraOS to attempt the disk boot (its
+    -- gate is the $BFFD flag byte, and Altirra BASIC's requests disk boot).
+    -- The XEX virtual-disk loader disables BASIC itself once running.
     consol_option_eff <= consol_option or
-                         (not boot_basic) when boot_opt_cnt /= 0 else
+                         (not boot_basic and not (disk_mounted and not cart_present))
+                             when boot_opt_cnt /= 0 else
                          consol_option;
+    cart_present <= '0' when cart_mode = x"00" else '1';
+
+    ------------------------------------------------------------------------
+    -- SIO disk server: serves the PSRAM-resident ATR/XEX on D1:
+    ------------------------------------------------------------------------
+    disk : entity work.sio_disk_server
+    generic map ( CLK_HZ => 28687500 )
+    port map (
+        clk     => clk_core,
+        reset_n => reset_n,          -- FSM+serial reset with the Atari; the
+                                     -- load queue and mount parse are reset-free
+                                     -- (APF streams while reset is held)
+
+        pokey_enable => enable_179,
+        sio_command  => sio_command_w,
+        sio_txd      => sio_txd_w,
+        sio_clock    => sio_clock_w,
+        sio_rxd      => sio_rxd_w,
+
+        ld_en   => disk_ld_en,
+        ld_addr => disk_ld_addr,
+        ld_data => disk_ld_data,
+
+        size_exact => disk_size,
+        size_tog   => disk_size_tog,
+
+        st_req   => st_req,
+        st_we    => st_we,
+        st_addr  => st_addr,
+        st_wdata => st_wdata,
+        st_be    => st_be,
+        st_rdata => st_rdata,
+        st_ack   => st_ack,
+
+        disk_act => disk_act,
+
+        dbg_cmd_ready => dbg_sio_cmd_ready,
+        dbg_cmd_bytes => dbg_sio_cmd_bytes,
+        dbg_tx_pulse  => dbg_sio_tx_pulse,
+        dbg_tx_data   => dbg_sio_tx_data,
+        dbg_mounted   => sio_mounted_i
+    );
+    dbg_sio_mounted <= sio_mounted_i;
+    disk_mounted <= sio_mounted_i(3);
+    dbg_sio_lines <= sio_command_w & sio_txd_w & sio_rxd_w & enable_179;
 
     ------------------------------------------------------------------------
     -- The Atari core (generics as proven on the Tang Nano build)
@@ -644,16 +773,16 @@ begin
         KEYBOARD_RESPONSE => keyboard_response,
         KEYBOARD_SCAN     => keyboard_scan,
 
-        SIO_COMMAND => open,
-        SIO_RXD     => '1',
-        SIO_TXD     => open,
-        SIO_CLOCK   => open,
+        SIO_COMMAND => sio_command_w,
+        SIO_RXD     => sio_rxd_w,
+        SIO_TXD     => sio_txd_w,
+        SIO_CLOCK   => sio_clock_w,
         SIO_CLOCK_IN => '1',
         SIO_PROC    => '1',
         SIO_IRQ     => '1',
         SIO_MOTOR   => open,
         TAPE_AUDIO  => x"00",
-        ENABLE_179_EARLY => open,
+        ENABLE_179_EARLY => enable_179,
         PORTA_OUT_EXP => open,
 
         CONSOL_OPTION => consol_option_eff,

@@ -4,9 +4,13 @@ Atari 800XL core for the **Analogue Pocket** (openFPGA), ported from the
 [Tang Nano 20K build](https://github.com/carlosbravoa/atari800_tang_nano20k)
 of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
 
-## Status (v0.2.0 — hardware-confirmed v0.1 + built-in ROMs)
+## Status (v0.3.0 — hardware-confirmed: disks, XEX, built-in ROMs)
 
-- v0.1 confirmed working on Pocket hardware (boots, loads ROMs, plays carts).
+- v0.3 confirmed working on Pocket hardware: ATR disk games boot and play
+  at authentic 19200-baud SIO speed; carts, ROMs, reset all working.
+- Picking a disk cold-boots the machine automatically (every reset is a true
+  cold start via an RTL COLDST poke); picking another disk while one is
+  mounted hot-swaps it instead (multi-disk games).
 - NTSC 800XL, 128 KB RAM, chipset (6502C/ANTIC/GTIA/POKEY/PIA) verified in
   simulation; timing-clean bitstream for the Pocket's 5CEBA4.
 - **Zero-file boot**: AltirraOS-XL 3.11 + Altirra BASIC are embedded in the
@@ -21,9 +25,16 @@ of Mark Watson's `atari800core` (the same chipset RTL used by Atari800_MiSTer).
 - Video: native 352x240 into the Pocket scaler at 7.171875 MHz, genlocked
   line-buffer (no frame buffer), Altirra NTSC palette.
 - Audio: POKEY 16-bit PCM over I2S (48 kHz).
-- Not yet: ATR disks / XEX (needs the PicoRV32 firmware layer re-targeted from
-  SD/FatFs to APF `target_dataslot_read`), PAL, RAMBO 1088 KB (needs PSRAM),
-  dual-POKEY stereo, on-screen keyboard.
+- **ATR / XFD / XEX loading (phase 2)**: the picked file is streamed whole
+  into PSRAM by the APF (like a ROM — no softcore, no firmware); an RTL
+  SIO server (`rtl/pocket/sio_disk_server.vhd`, a transcription of the Tang
+  firmware's `sio_process_command`) answers D1: STATUS/READ/WRITE through
+  the real 19200-baud `sio_handler` serial path. Format detected by content
+  magic; XEX served via the baked 6502 boot loader (sectors 1-4, 24-bit
+  length patched live). Sector writes persist in PSRAM for the session.
+  Disk slot re-picks do NOT reload the bitstream -> mid-game disk swap works.
+- Not yet: disk write-back to SD, PAL, RAMBO 1088 KB, >64 KB carts,
+  dual-POKEY stereo, on-screen keyboard, second drive (D2:).
 
 ## Architecture
 

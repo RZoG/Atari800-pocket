@@ -13,7 +13,10 @@ straight into the game; without one it drops into the self-test
 screen. Enable "Boot to BASIC" in Core Settings for the classic
 BASIC prompt.
 
-Load a cartridge (.car or raw .rom up to 64 KB) to play games.
+Load a cartridge (.car or raw .rom up to 64 KB), a disk image
+(.atr / .xfd) or an executable (.xex / .com / .exe) to play games.
+Disk sector writes work during the session (not saved back to SD).
+Picking a new disk does not restart the machine (disk swapping).
 
 Controls:
   D-pad     joystick 1

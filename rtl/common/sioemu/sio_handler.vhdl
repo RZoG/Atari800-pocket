@@ -68,6 +68,7 @@ ARCHITECTURE vhdl OF sio_handler IS
 	signal sio_command_rising : std_logic;
 
 	signal receive_write : std_logic;
+	signal receive_fifo_data : std_logic_vector(14 downto 0); -- VHDL-93: expressions are not legal port actuals
 
 	signal addr_decoded : std_logic_vector(15 downto 0);
 
@@ -468,11 +469,13 @@ fifo_tx_count <= "0000000" & tx_pending;
 
 	receive_write <= s2p_write;
 
+	receive_fifo_data <= "000000"&command_active&sio_data_out_reg&s2p_shift_reg(6 downto 0);
+
 receive_fifo : entity work.fifo_receive
 	PORT MAP
 	(
 		clock		=> clk,
-		data		=> "000000"&command_active&sio_data_out_reg&s2p_shift_reg(6 downto 0),
+		data		=> receive_fifo_data,
 		rdreq		=> fifo_rx_advance,
 		wrreq		=> receive_write,
 		empty		=> fifo_rx_empty,

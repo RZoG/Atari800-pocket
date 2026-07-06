@@ -245,7 +245,10 @@ PORTB_IN <= PORTB_OUT when atari800mode = '0' else (not(PORTB_DIR_OUT) or PORTB_
 ANTIC_LIGHTPEN <= JOY2_n(4) and JOY1_n(4);
 
 -- GTIA triggers
-GTIA_TRIG <= "11"&JOY2_n(4)&JOY1_n(4) when atari800mode = '0' else JOY4_n(4)&JOY3_n(4)&JOY2_n(4)&JOY1_n(4);
+-- XL/XE: TRIG2 must read 0 = "keyboard present". AltirraOS's XEGS logic
+-- treats TRIG2=1 as a keyboardless XEGS and selects GAME over BASIC, which
+-- also kills its $BFFD-gated disk boot. (Stock XL OS ignores TRIG2 here.)
+GTIA_TRIG <= "10"&JOY2_n(4)&JOY1_n(4) when atari800mode = '0' else JOY4_n(4)&JOY3_n(4)&JOY2_n(4)&JOY1_n(4);
 
 -- Since we're not exposing PBI, expose a few key parts needed for SDRAM
 SDRAM_DI <= PBI_WRITE_DATA;

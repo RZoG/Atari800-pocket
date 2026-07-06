@@ -27,8 +27,10 @@ use std.textio.all;
 entity atari800_pocket_tb is
 generic (
     RUN_FRAMES : integer := 3;
-    EMBEDDED_BOOT : integer := 0   -- 1: skip loader streaming, boot the
+    EMBEDDED_BOOT : integer := 0;  -- 1: skip loader streaming, boot the
                                    -- built-in AltirraOS/BASIC images
+    DISK_FILE : string := ""       -- ATR/XEX image streamed into the disk
+                                   -- slot + behavioral PSRAM before boot
 );
 end atari800_pocket_tb;
 
@@ -48,6 +50,24 @@ architecture sim of atari800_pocket_tb is
     signal video_de, video_hs, video_vs : std_logic;
     signal audio_l, audio_r : std_logic_vector(15 downto 0);
     signal dbg_sof, dbg_blank : std_logic;
+
+    -- disk port + behavioral 512 KB storage (16-bit words)
+    signal disk_ld_en   : std_logic := '0';
+    signal disk_ld_addr : std_logic_vector(22 downto 0) := (others => '0');
+    signal disk_ld_data : std_logic_vector(15 downto 0) := (others => '0');
+    signal disk_size    : std_logic_vector(23 downto 0) := (others => '0');
+    signal disk_size_tog : std_logic := '0';
+    signal st_req, st_we, st_ack : std_logic;
+    signal st_addr  : std_logic_vector(21 downto 0);
+    signal st_wdata, st_rdata : std_logic_vector(15 downto 0);
+    signal st_be    : std_logic_vector(1 downto 0);
+    signal disk_act : std_logic;
+    signal disk_loaded : boolean := false;
+    signal dbg_sio_cmd_ready, dbg_sio_tx_pulse : std_logic;
+    signal dbg_sio_cmd_bytes : std_logic_vector(39 downto 0);
+    signal dbg_sio_tx_data : std_logic_vector(7 downto 0);
+    signal dbg_sio_mounted : std_logic_vector(3 downto 0);
+    signal dbg_sio_lines : std_logic_vector(3 downto 0);
     signal dbg_mem_done, dbg_mem_write : std_logic;
     signal dbg_mem_addr  : std_logic_vector(24 downto 0);
     signal dbg_mem_rdata : std_logic_vector(31 downto 0);
@@ -144,7 +164,30 @@ begin
         consol_option => '0',
         key_return    => '0',
         key_space     => '0',
-        boot_basic    => '0',   -- ship default: Option held -> self-test/cart
+        boot_basic    => '1',   -- BASIC mapped: AltirraOS gates disk boot on
+                                -- the $BFFD flag byte (Altirra BASIC's = 0x05)
+
+        disk_ld_en    => disk_ld_en,
+        disk_ld_addr  => disk_ld_addr,
+        disk_ld_data  => disk_ld_data,
+        disk_size     => disk_size,
+        disk_size_tog => disk_size_tog,
+        st_req        => st_req,
+        st_we         => st_we,
+        st_addr       => st_addr,
+        st_wdata      => st_wdata,
+        st_be         => st_be,
+        st_rdata      => st_rdata,
+        st_ack        => st_ack,
+        disk_act      => disk_act,
+
+        dbg_sio_cmd_ready => dbg_sio_cmd_ready,
+        dbg_sio_cmd_bytes => dbg_sio_cmd_bytes,
+        dbg_sio_tx_pulse  => dbg_sio_tx_pulse,
+        dbg_sio_tx_data   => dbg_sio_tx_data,
+        dbg_sio_mounted   => dbg_sio_mounted,
+        dbg_sio_lines     => dbg_sio_lines,
+
         dbg_sof       => dbg_sof,
         dbg_blank     => dbg_blank,
         dbg_mem_done  => dbg_mem_done,
@@ -154,23 +197,196 @@ begin
         dbg_mem_wdata => dbg_mem_wdata
     );
 
-    -- memory transaction trace: first 120 transactions after reset release
+    -- memory transaction trace -> mem_trace.log (full boot, capped)
     memtrace : process
         variable n : integer := 0;
+        variable l : line;
+        file tf : text;
     begin
         wait until reset_n = '1';
-        while not done and n < 120 loop
+        file_open(tf, "mem_trace.log", write_mode);
+        while not done and n < 5000000 loop
             wait until rising_edge(clk_core);
             if dbg_mem_done = '1' then
                 if dbg_mem_write = '1' then
-                    report "MEM WR [" & hex(dbg_mem_addr) & "] <= " & hex(dbg_mem_wdata);
+                    write(l, "WR " & hex(dbg_mem_addr) & " " & hex(dbg_mem_wdata));
                 else
-                    report "MEM RD [" & hex(dbg_mem_addr) & "] => " & hex(dbg_mem_rdata);
+                    write(l, "RD " & hex(dbg_mem_addr) & " " & hex(dbg_mem_rdata));
                 end if;
+                writeline(tf, l);
                 n := n + 1;
             end if;
         end loop;
+        file_close(tf);
         report "=== memtrace done (" & integer'image(n) & " transactions) ===";
+        wait;
+    end process;
+
+    -- behavioral PSRAM: 512 KB, 3-cycle latency, honours byte enables
+    storage : process(clk_core)
+        type stmem_t is array (0 to 262143) of std_logic_vector(15 downto 0);
+        variable mem : stmem_t;
+        variable lat : integer := 0;
+        variable w : std_logic_vector(15 downto 0);
+    begin
+        if rising_edge(clk_core) then
+            st_ack <= '0';
+            if st_req = '1' and st_ack = '0' then
+                if lat < 3 then
+                    lat := lat + 1;
+                else
+                    lat := 0;
+                    if st_we = '1' then
+                        w := mem(to_integer(unsigned(st_addr(17 downto 0))));
+                        if st_be(0) = '1' then w(7 downto 0)  := st_wdata(7 downto 0);  end if;
+                        if st_be(1) = '1' then w(15 downto 8) := st_wdata(15 downto 8); end if;
+                        mem(to_integer(unsigned(st_addr(17 downto 0)))) := w;
+                    else
+                        st_rdata <= mem(to_integer(unsigned(st_addr(17 downto 0))));
+                    end if;
+                    st_ack <= '1';
+                end if;
+            end if;
+        end if;
+    end process;
+
+    -- stream the disk image into the loader port (like the APF would)
+    diskload : process
+        type char_file is file of character;
+        file f : char_file;
+        variable c0, c1 : character;
+        variable widx : integer := 0;
+        variable nbytes : integer := 0;
+        variable w : std_logic_vector(15 downto 0);
+    begin
+        if DISK_FILE'length = 0 then
+            disk_loaded <= true;
+            wait;
+        end if;
+        wait for 40*TCLK;
+        file_open(f, DISK_FILE, read_mode);
+        while not endfile(f) loop
+            read(f, c0);
+            nbytes := nbytes + 1;
+            w(7 downto 0) := std_logic_vector(to_unsigned(character'pos(c0), 8));
+            if not endfile(f) then
+                read(f, c1);
+                nbytes := nbytes + 1;
+                w(15 downto 8) := std_logic_vector(to_unsigned(character'pos(c1), 8));
+            else
+                w(15 downto 8) := (others => '0');
+            end if;
+            wait until rising_edge(clk_core);
+            disk_ld_en   <= '1';
+            disk_ld_addr <= std_logic_vector(to_unsigned(widx, 23));
+            disk_ld_data <= w;
+            wait until rising_edge(clk_core);
+            disk_ld_en <= '0';
+            for k in 0 to 16 loop
+                wait until rising_edge(clk_core);
+            end loop;
+            widx := widx + 1;
+        end loop;
+        file_close(f);
+        -- publish the exact size (as core_top does from the datatable)
+        disk_size <= std_logic_vector(to_unsigned(nbytes, 24));
+        wait until rising_edge(clk_core);
+        disk_size_tog <= not disk_size_tog;
+        report "disk image streamed: " & integer'image(nbytes) & " bytes";
+        disk_loaded <= true;
+        wait;
+    end process;
+
+    -- SIO exchange monitor: command frames + every response byte
+    siomon : process
+        variable n_cmd, n_tx : integer := 0;
+        variable ready_d : std_logic := '0';
+    begin
+        wait until reset_n = '1';
+        report "SIO: mounted flags (mnt/xfd/xex/atr) = " &
+               integer'image(to_integer(unsigned(dbg_sio_mounted)));
+        while not done loop
+            wait until rising_edge(clk_core);
+            if dbg_sio_cmd_ready = '1' and ready_d = '0' and n_cmd < 40 then
+                n_cmd := n_cmd + 1;
+                report "SIO CMD: dev=" & hex(dbg_sio_cmd_bytes(7 downto 0)) &
+                       " cmd=" & hex(dbg_sio_cmd_bytes(15 downto 8)) &
+                       " aux=" & hex(dbg_sio_cmd_bytes(31 downto 16)) &
+                       " ck="  & hex(dbg_sio_cmd_bytes(39 downto 32));
+            end if;
+            ready_d := dbg_sio_cmd_ready;
+            if dbg_sio_tx_pulse = '1' and n_tx < 40 then
+                n_tx := n_tx + 1;
+                report "SIO TX: " & hex(dbg_sio_tx_data);
+            end if;
+        end loop;
+        report "SIO totals: " & integer'image(n_cmd) & " cmds, " &
+               integer'image(n_tx) & " tx bytes";
+        wait;
+    end process;
+
+    -- pin-level monitor: command-line edges, TXD edges, 1.79 MHz tick liveness
+    pinmon : process
+        variable cmd_d, txd_d, rxd_d : std_logic := '1';
+        variable n_cmd_edge, n_txd_edge, n_rxd_edge : integer := 0;
+        variable e179_ticks : integer := 0;
+        variable cyc : integer := 0;
+    begin
+        wait until reset_n = '1';
+        while not done loop
+            wait until rising_edge(clk_core);
+            cyc := cyc + 1;
+            if dbg_sio_lines(0) = '1' then
+                e179_ticks := e179_ticks + 1;
+            end if;
+            if cyc = 2000000 then   -- ~70 ms in
+                report "PIN: e179 ticks in first 2M cycles = " & integer'image(e179_ticks);
+            end if;
+            if dbg_sio_lines(1) /= rxd_d then
+                n_rxd_edge := n_rxd_edge + 1;
+                if n_rxd_edge <= 6 or (n_rxd_edge mod 100) = 0 then
+                    report "PIN: RXD edge #" & integer'image(n_rxd_edge) &
+                           " at cycle " & integer'image(cyc);
+                end if;
+            end if;
+            rxd_d := dbg_sio_lines(1);
+            if dbg_sio_lines(3) /= cmd_d and n_cmd_edge < 20 then
+                n_cmd_edge := n_cmd_edge + 1;
+                report "PIN: SIO_COMMAND -> " & std_logic'image(dbg_sio_lines(3)) &
+                       " at cycle " & integer'image(cyc);
+            end if;
+            cmd_d := dbg_sio_lines(3);
+            if dbg_sio_lines(2) /= txd_d then
+                n_txd_edge := n_txd_edge + 1;
+                if n_txd_edge <= 10 then
+                    report "PIN: SIO_TXD edge #" & integer'image(n_txd_edge) &
+                           " at cycle " & integer'image(cyc);
+                end if;
+            end if;
+            txd_d := dbg_sio_lines(2);
+        end loop;
+        report "PIN totals: cmd edges=" & integer'image(n_cmd_edge) &
+               " txd edges=" & integer'image(n_txd_edge) &
+               " e179=" & integer'image(e179_ticks);
+        wait;
+    end process;
+
+    -- disk activity monitor: counts served READ/WRITE commands
+    actmon : process
+        variable n : integer := 0;
+    begin
+        wait until reset_n = '1';
+        while not done loop
+            wait until rising_edge(clk_core);
+            if disk_act = '1' then
+                n := n + 1;
+                if n <= 20 or (n mod 50) = 0 then
+                    report "disk server: command #" & integer'image(n);
+                end if;
+                wait until disk_act = '0' or done;
+            end if;
+        end loop;
+        report "disk server served " & integer'image(n) & " READ/WRITE commands";
         wait;
     end process;
 
@@ -180,6 +396,7 @@ begin
         wait for 20*TCLK;
 
         if EMBEDDED_BOOT = 1 then
+            wait until disk_loaded;
             wait for 200*TCLK;
             report "=== releasing reset (embedded AltirraOS boot) ===";
             reset_n <= '1';
