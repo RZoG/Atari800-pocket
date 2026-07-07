@@ -49,6 +49,7 @@ port (
     ld_en    : in std_logic;
     ld_addr  : in std_logic_vector(22 downto 0);  -- 16-bit word address
     ld_data  : in std_logic_vector(15 downto 0);  -- [7:0]=even byte, [15:8]=odd
+    detach   : in std_logic;                      -- pulse: unmount (drive off)
 
     -- exact file size from the APF datatable (quasi-static; latch on toggle)
     size_exact : in std_logic_vector(23 downto 0);
@@ -186,7 +187,11 @@ begin
         variable endb : unsigned(23 downto 0);
     begin
         if rising_edge(clk) then
-            if ld_en = '1' then
+            if detach = '1' then
+                ld_seen <= '0';
+                size_counted <= (others => '0');
+                size_lat <= (others => '0');
+            elsif ld_en = '1' then
                 ld_seen <= '1';
                 endb := (unsigned(ld_addr) & '0') + 2;   -- bytes covered so far
                 if unsigned(ld_addr) = 0 then

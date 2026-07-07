@@ -8,10 +8,9 @@ freely-distributable replacements) are built into the core. Original
 ATARIXL.ROM / ATARIBAS.ROM can optionally be placed in
 Assets/atari800/common/ and will be used instead.
 
-Boot behaviour: like a console. With a cartridge loaded it boots
-straight into the game; without one it drops into the self-test
-screen. Enable "Boot to BASIC" in Core Settings for the classic
-BASIC prompt.
+Boot behaviour: like a console. A cartridge boots straight into
+the game, a disk boots the disk, nothing at all drops into the
+self-test screen.
 
 Load a cartridge (.car up to 4 MB or raw .rom 2-16 K), a disk image
 (.atr / .xfd) or an executable (.xex / .com / .exe) to play games.
@@ -19,7 +18,8 @@ Disk sector writes work during the session (not saved back to SD).
 The first disk pick cold-boots the machine; picking another disk
 while one is mounted swaps it without a restart (multi-disk games).
 During disk activity, "D" and "S" blocks appear at the bottom left.
-Core Settings: Boot to BASIC, Screen position, Reset Atari.
+Core Settings: Reset Atari, Screen position, Detach Cartridge,
+Detach Disk.
 
 Controls:
   D-pad     joystick 1

@@ -164,8 +164,10 @@ begin
         consol_option => '0',
         key_return    => '0',
         key_space     => '0',
-        boot_basic    => '1',   -- BASIC mapped: AltirraOS gates disk boot on
-                                -- the $BFFD flag byte (Altirra BASIC's = 0x05)
+        cart_detach   => '0',
+        disk_detach   => '0',
+        boot_basic    => '0',   -- ship default (suppressed automatically when
+                                -- a disk is mounted with no cartridge)
 
         disk_ld_en    => disk_ld_en,
         disk_ld_addr  => disk_ld_addr,

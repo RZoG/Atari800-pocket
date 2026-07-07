@@ -322,9 +322,17 @@ end
     reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
     reg  [7:0]      h_pos = 8'd12;      // capture-skip pixels (picture moves left);
                                         // 12 = centered (hardware-tuned on the Pocket)
+    reg  [3:0]      cart_detach_stretch = 0;
+    reg  [3:0]      disk_detach_stretch = 0;
+    wire            cart_detach_74 = (cart_detach_stretch != 0);
+    wire            disk_detach_74 = (disk_detach_stretch != 0);
 always @(posedge clk_74a) begin
     if(arm_stretch != 0)
         arm_stretch <= arm_stretch - 1'b1;
+    if(cart_detach_stretch != 0)
+        cart_detach_stretch <= cart_detach_stretch - 1'b1;
+    if(disk_detach_stretch != 0)
+        disk_detach_stretch <= disk_detach_stretch - 1'b1;
     if(disk_boot_arm)
         arm_stretch <= 4'hF;
     if(bridge_wr) begin
@@ -337,6 +345,13 @@ always @(posedge clk_74a) begin
         end
         32'h00000058: begin
             h_pos <= bridge_wr_data[7:0];       // "Screen position" slider
+        end
+        32'h0000005C: begin
+            cart_detach_stretch <= 4'hF;        // "Detach Cartridge" action
+            arm_stretch <= 4'hF;                //   ... and cold boot
+        end
+        32'h00000060: begin
+            disk_detach_stretch <= 4'hF;        // "Detach Disk" action
         end
         endcase
     end
@@ -857,6 +872,9 @@ synch_3 #(.WIDTH(32)) s06(cont2_key, cont2_key_s, clk_core);
 synch_3 s07(boot_basic, boot_basic_s, clk_core);
     wire [7:0] h_pos_s;
 synch_3 #(.WIDTH(8)) s10(h_pos, h_pos_s, clk_core);
+    wire cart_detach_s, disk_detach_s;
+synch_3 s11(cart_detach_74, cart_detach_s, clk_core);
+synch_3 s12(disk_detach_74, disk_detach_s, clk_core);
 
     wire consol_start  = cont1_key_s[15];    // Start button
     wire consol_select = cont1_key_s[14];    // Select button
@@ -900,6 +918,8 @@ atari800_pocket atari (
     .consol_option  ( consol_option ),
     .key_return     ( key_return ),
     .key_space      ( key_space ),
+    .cart_detach    ( cart_detach_s ),
+    .disk_detach    ( disk_detach_s ),
     .boot_basic     ( boot_basic_s ),
 
     .disk_ld_en     ( disk_wr ),

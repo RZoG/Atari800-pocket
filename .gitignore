@@ -8,4 +8,4 @@ src/fpga/*.ipregen.rpt
 sim/work/
 out/
 *.rbf_r
-!pkg/Cores/cbravoa.Atari800/bitstream.rbf_r
+!pkg/Cores/bravo.Atari800/bitstream.rbf_r

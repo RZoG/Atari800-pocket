@@ -2,13 +2,15 @@
   "core": {
     "magic": "APF_VER_1",
     "metadata": {
-      "platform_ids": ["atari800"],
+      "platform_ids": [
+        "atari800"
+      ],
       "shortname": "Atari800",
       "description": "Atari 800XL home computer. Port of the atari800core (Mark Watson) from the Tang Nano 20K build. NTSC, 128 KB RAM, cartridges up to 64 KB.",
-      "author": "cbravoa",
+      "author": "bravo",
       "url": "https://github.com/cbravoa/atari800-pocket",
-      "version": "0.1.0",
-      "date_release": "2026-07-05"
+      "version": "0.5.0-beta",
+      "date_release": "2026-07-06"
     },
     "framework": {
       "target_product": "Analogue Pocket",

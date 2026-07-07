@@ -11,13 +11,13 @@ echo "=== Quartus compile ==="
 echo "=== bitstream reverse ==="
 python3 tools/reverse_bits.py \
     src/fpga/output_files/ap_core.rbf \
-    pkg/Cores/cbravoa.Atari800/bitstream.rbf_r
+    pkg/Cores/bravo.Atari800/bitstream.rbf_r
 
 echo "=== artwork ==="
 python3 tools/make_artwork.py
 
 echo "=== validate JSON ==="
-for j in pkg/Cores/cbravoa.Atari800/*.json pkg/Platforms/*.json; do
+for j in pkg/Cores/bravo.Atari800/*.json pkg/Platforms/*.json; do
     python3 -m json.tool "$j" > /dev/null || { echo "BAD JSON: $j"; exit 1; }
 done
 

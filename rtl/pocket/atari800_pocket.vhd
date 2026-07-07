@@ -68,6 +68,8 @@ port (
     consol_option : in std_logic;
     key_return    : in std_logic;                     -- 1 = pressed
     key_space     : in std_logic;
+    cart_detach   : in std_logic;                     -- pulse: unload cartridge
+    disk_detach   : in std_logic;                     -- pulse: unmount disk
     boot_basic    : in std_logic;                     -- 1 = classic BASIC boot;
                                                       -- 0 (default) = hold Option
                                                       -- through the boot window so
@@ -519,7 +521,11 @@ begin
     cart_parse : process(clk_core)
     begin
         if rising_edge(clk_core) then
-            if cart_ld_en = '1' then
+            if cart_detach = '1' then
+                cart_seen_data <= '0';
+                cart_is_car    <= '0';
+                cart_max_word  <= (others => '0');
+            elsif cart_ld_en = '1' then
                 cart_seen_data <= '1';
                 if unsigned(cart_ld_addr) = 0 then
                     cart_w0 <= cart_ld_data;          -- bytes 0,1
@@ -924,6 +930,7 @@ begin
         ld_en   => disk_ld_en,
         ld_addr => disk_ld_addr,
         ld_data => disk_ld_data,
+        detach  => disk_detach,
 
         size_exact => disk_size,
         size_tog   => disk_size_tog,

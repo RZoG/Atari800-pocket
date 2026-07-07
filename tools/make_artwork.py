@@ -72,7 +72,7 @@ W, H = 36, 36
 icon = [[0] * W for _ in range(H)]
 draw_fuji(icon, W, H, 6, 0, 1, 255)
 draw_text(icon, W, H, "800", 6, 26, 1, 200)
-emit(icon, W, H, PKG / "Cores/cbravoa.Atari800/icon.bin")
+emit(icon, W, H, PKG / "Cores/bravo.Atari800/icon.bin")
 
 # ---- platform image 521x165 ----
 W, H = 521, 165
