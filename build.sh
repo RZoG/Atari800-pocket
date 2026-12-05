@@ -24,7 +24,9 @@ done
 echo "=== assemble SD tree in out/ ==="
 rm -rf out
 mkdir -p out
-cp -r pkg/Cores pkg/Platforms pkg/Assets out/
+cp -r pkg/Cores pkg/Platforms out/
+# git does not keep empty folders, so create the asset folder here
+mkdir -p out/Assets/atari800/common
 
 echo "=== done: copy out/* to the Pocket SD card root ==="
 echo "    (plus ATARIXL.ROM / ATARIBAS.ROM into Assets/atari800/common/)"
