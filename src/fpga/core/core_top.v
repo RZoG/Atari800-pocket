@@ -322,6 +322,8 @@ end
     reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
     reg  [7:0]      h_pos = 8'd12;      // capture-skip pixels (picture moves left);
                                         // 12 = centered (hardware-tuned on the Pocket)
+    reg             stereo_en = 0;      // 1 = second POKEY at $D210 (right channel)
+    reg             pal_en = 0;         // 1 = PAL machine (312 lines, 50 Hz)
     reg  [3:0]      cart_detach_stretch = 0;
     reg  [3:0]      disk_detach_stretch = 0;
     wire            cart_detach_74 = (cart_detach_stretch != 0);
@@ -352,6 +354,12 @@ always @(posedge clk_74a) begin
         end
         32'h00000060: begin
             disk_detach_stretch <= 4'hF;        // "Detach Disk" action
+        end
+        32'h00000064: begin
+            stereo_en <= bridge_wr_data[0];     // "Stereo POKEY" check
+        end
+        32'h00000068: begin
+            pal_en <= bridge_wr_data[0];        // "PAL (50 Hz)" check
         end
         endcase
     end
@@ -875,6 +883,9 @@ synch_3 #(.WIDTH(8)) s10(h_pos, h_pos_s, clk_core);
     wire cart_detach_s, disk_detach_s;
 synch_3 s11(cart_detach_74, cart_detach_s, clk_core);
 synch_3 s12(disk_detach_74, disk_detach_s, clk_core);
+    wire stereo_s, pal_s;
+synch_3 s13(stereo_en, stereo_s, clk_core);
+synch_3 s14(pal_en, pal_s, clk_core);
 
     wire consol_start  = cont1_key_s[15];    // Start button
     wire consol_select = cont1_key_s[14];    // Select button
@@ -931,6 +942,8 @@ atari800_pocket atari (
     .cart_ld_data   ( cart_data ),
 
     .h_pos          ( h_pos_s ),
+    .stereo         ( stereo_s ),
+    .pal            ( pal_s ),
 
     .disk_size      ( disk_size_74 ),
     .disk_size_tog  ( disk_size_tog_s ),

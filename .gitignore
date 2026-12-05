@@ -6,6 +6,7 @@ src/fpga/c5_pin_model_dump.txt
 src/fpga/*.qws
 src/fpga/*.ipregen.rpt
 sim/work/
+sim/work_*/
 out/
 *.rbf_r
 !pkg/Cores/bravo.Atari800/bitstream.rbf_r

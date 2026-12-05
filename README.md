@@ -38,9 +38,9 @@ cycle-exact 6502C, ANTIC, GTIA and POKEY, with disks loading over a real
 - **On-screen activity** — a green **D** (disk transfer) and white **S**
   (SIO command) appear bottom-left while loading, so long loads are
   visibly alive.
-- **Original hardware fidelity** — NTSC timings from a genlocked
-  line-buffer pipeline (no frame buffer, minimal latency), Altirra NTSC
-  palette, 16-bit POKEY audio at 48 kHz.
+- **Original hardware fidelity** — NTSC or PAL timings from a genlocked
+  line-buffer pipeline (no frame buffer, minimal latency), Altirra
+  palette, 16-bit POKEY audio at 48 kHz, optional stereo (dual POKEY).
 
 ## Installation
 
@@ -74,6 +74,11 @@ Second controller (docked) maps to joystick 2.
 - **Detach Cartridge** — unload the cartridge and cold-boot.
 - **Detach Disk** — switch the drive off (the running program keeps
   running; a later reset boots without it).
+- **Stereo POKEY** — adds a second POKEY at `$D210` on the right channel
+  (the common stereo upgrade). Mono software then plays on the left
+  channel only, so leave it off unless the program is stereo.
+- **PAL (50 Hz)** — switches ANTIC/GTIA to PAL (312 lines, 50 Hz, PAL
+  palette). Software checks this at boot: change it, then **Reset Atari**.
 
 ## Building from source
 
@@ -83,7 +88,12 @@ used for the simulation testbench — no commercial simulator needed.
 ```
 ./build.sh          # Quartus compile -> bitstream.rbf_r -> artwork -> out/
 sim/run_sim.sh 60 1 sim/boot_test.atr   # full AltirraOS disk-boot sim
+SIM=nvc PAL=1 STEREO=1 sim/run_sim.sh 3  # NVC instead of GHDL (e.g. macOS,
+                                         # `brew install nvc`), PAL + stereo
 ```
+
+The script splits paths on spaces, so run it from a path without spaces.
+Set `WORK=<dir>` to run several simulations in parallel.
 
 `out/` is the ready-to-copy SD card tree.
 
@@ -117,13 +127,14 @@ drive. Everything interesting is plain VHDL and simulates in GHDL.
 
 ## Roadmap / known limitations
 
-- NTSC only (no PAL yet); 128 KB RAM (no RAMBO expansion yet)
+- PAL mode keeps the NTSC master clock (CPU at 1.79 MHz instead of
+  1.77 MHz), so PAL software runs ~0.9% fast and sounds ~0.9% sharp
+- 128 KB RAM (no RAMBO expansion yet)
 - Disk writes persist for the session only (no write-back to the SD card)
 - Single drive (D1:), no cassette
 - No on-screen keyboard yet — BASIC and text adventures are not really
   usable (B and X type Return and Space, that's all)
 - Disk loads run at the authentic 19,200 baud; a fast-load path is planned
-- No dual-POKEY stereo yet
 
 ## Credits
 

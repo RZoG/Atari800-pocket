@@ -25,6 +25,26 @@
         "enabled": true,
         "address": "0x60",
         "value": 1
+      },
+      {
+        "name": "Stereo POKEY",
+        "id": 15,
+        "type": "check",
+        "enabled": true,
+        "persist": true,
+        "writeonly": true,
+        "address": "0x64",
+        "defaultval": 0
+      },
+      {
+        "name": "PAL (50 Hz)",
+        "id": 16,
+        "type": "check",
+        "enabled": true,
+        "persist": true,
+        "writeonly": true,
+        "address": "0x68",
+        "defaultval": 0
       }
     ],
     "messages": []

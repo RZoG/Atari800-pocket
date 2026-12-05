@@ -1,18 +1,26 @@
 #!/bin/bash
-# Analyze + elaborate + run the atari800_pocket testbench under GHDL (mcode).
-# Usage: ./run_sim.sh [run_frames]
+# Analyze + elaborate + run the atari800_pocket testbench under GHDL (mcode)
+# or NVC (SIM=nvc; e.g. macOS: `brew install nvc`).
+# Usage: ./run_sim.sh [run_frames] [embedded_boot] [disk_file]
+# Extra testbench generics via env: PAL=1 (PAL machine), STEREO=1
 set -e
 cd "$(dirname "$0")"
 
+SIM=${SIM:-ghdl}
 GHDL=${GHDL:-$HOME/tools/ghdl-mcode-6.0.0-ubuntu24.04-x86_64/bin/ghdl}
+NVC=${NVC:-nvc}
 RTL=$(cd ../rtl && pwd)
 FLAGS="--std=93c -fsynopsys -fexplicit"
+NVC_STD="--std=1993"
+PAL=${PAL:-0}
+STEREO=${STEREO:-0}
 RUN_FRAMES=${1:-3}
 EMBEDDED=${2:-0}
 DISK=${3:-}
 
-mkdir -p work
-cd work
+WORK=${WORK:-work}   # separate dirs allow parallel runs
+mkdir -p "$WORK"
+cd "$WORK"
 
 A8=$RTL/common/a8core
 CMP=$RTL/common/components
@@ -79,7 +87,12 @@ $PKT/atari800_pocket.vhd
 for pass in 1 2 3; do
     ok=1
     for f in $FILES; do
-        if ! $GHDL -a $FLAGS "$f" 2>err.log; then
+        if [ "$SIM" = nvc ]; then
+            analyze() { $NVC $NVC_STD -a --relaxed "$1"; }
+        else
+            analyze() { $GHDL -a $FLAGS "$1"; }
+        fi
+        if ! analyze "$f" 2>err.log; then
             ok=0
             if [ $pass = 3 ]; then
                 echo "=== analysis failed on pass 3: $f ==="
@@ -92,10 +105,17 @@ for pass in 1 2 3; do
 done
 echo "=== analysis clean (pass $pass) ==="
 
-$GHDL -e $FLAGS atari800_pocket_tb
-
-echo "=== running $RUN_FRAMES frames ==="
-$GHDL -r $FLAGS atari800_pocket_tb -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" ${DISK:+-gDISK_FILE="$DISK"} \
-    --ieee-asserts=disable 2>&1 | grep -v "metavalue" > sim_run.log
+echo "=== running $RUN_FRAMES frames (PAL=$PAL STEREO=$STEREO) ==="
+if [ "$SIM" = nvc ]; then
+    $NVC $NVC_STD -e -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" \
+        ${DISK:+-gDISK_FILE="$DISK"} -gPAL_MODE="$PAL" -gSTEREO_MODE="$STEREO" \
+        atari800_pocket_tb
+    $NVC $NVC_STD -r --ieee-warnings=off atari800_pocket_tb 2>&1 > sim_run.log || true
+else
+    $GHDL -e $FLAGS atari800_pocket_tb
+    $GHDL -r $FLAGS atari800_pocket_tb -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" ${DISK:+-gDISK_FILE="$DISK"} \
+        -gPAL_MODE="$PAL" -gSTEREO_MODE="$STEREO" \
+        --ieee-asserts=disable 2>&1 | grep -v "metavalue" > sim_run.log
+fi
 tail -60 sim_run.log
 echo "=== done: frames in sim/work/frame*.ppm, log in stdout ==="

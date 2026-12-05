@@ -41,7 +41,7 @@ END pokey_mixer_mux;
 
 ARCHITECTURE vhdl OF pokey_mixer_mux IS
 	signal LEFT_CHANNEL_NEXT : STD_LOGIC;
-	signal LEFT_CHANNEL_REG : STD_LOGIC;
+	signal LEFT_CHANNEL_REG : STD_LOGIC := '0'; -- power-up value (FPGA default); without it simulation never leaves U
 
 	signal CHANNEL_0_SEL : STD_LOGIC_VECTOR(3 downto 0);
 	signal CHANNEL_1_SEL : STD_LOGIC_VECTOR(3 downto 0);

@@ -5,7 +5,8 @@
 -- core_top.v, stays thin: PLL, APF bridge, data_loader byte streams, I2S).
 --
 -- Contains:
---  * atari800core_simple_sdram (Mark Watson core, cycle_length=16, NTSC,
+--  * atari800core_simple_sdram (Mark Watson core, cycle_length=16,
+--    NTSC or PAL (live `pal` input), mono or stereo POKEY (`stereo` input),
 --    palette=0 => raw GTIA colour code on VIDEO_B)
 --  * BRAM memory server on the core's SDRAM_* handshake (v1: all-BRAM)
 --      0x000000-0x01FFFF  main RAM 128 KB   (RAM_SELECT = "001")
@@ -35,7 +36,11 @@ generic (
     -- first active output line (lines after start-of-field); must trail the
     -- capture write row by <8 lines. Verified in sim: first active Atari line
     -- is measured by the testbench; keep V_PIC_TOP = that + ~4.
-    V_PIC_TOP : integer := 20
+    V_PIC_TOP : integer := 20;
+    -- extra lines between start-of-field and the first active line in PAL:
+    -- ANTIC raises vsync at line 255 of 262 (NTSC) but at line 275 of 312
+    -- (PAL), so the picture starts 45 instead of 15 lines after SOF.
+    V_PIC_TOP_PAL_EXTRA : integer := 30
 );
 port (
     clk_core : in std_logic;   -- 28.6875 MHz (16 x 1.79 MHz NTSC)
@@ -90,6 +95,14 @@ port (
     -- horizontal picture position: skip this many leading active pixels
     -- per captured line (live from the interact slider)
     h_pos : in std_logic_vector(7 downto 0);
+
+    -- machine options (clk_core domain, from Core Settings; quasi-static)
+    --   stereo: 1 = second POKEY at $D210 on the right channel (mono
+    --           software then plays on the left channel only)
+    --   pal:    1 = PAL ANTIC/GTIA (312 lines, 50 Hz); software detects it
+    --           at boot, so change it and then reset the Atari
+    stereo : in std_logic := '0';
+    pal    : in std_logic := '0';
 
     -- exact disk file size (from APF datatable; latch on toggle change)
     disk_size     : in std_logic_vector(23 downto 0);
@@ -244,12 +257,15 @@ architecture rtl of atari800_pocket is
     constant H_TOT : integer := 456;
     constant H_ACT : integer := 352;
     constant H_BP  : integer := 10;   -- DE starts at hx = 10 (after HS pulse)
-    constant V_TOT_SAFETY : integer := 280; -- wrap guard if a SOF is dropped
+    -- wrap guard if a SOF is dropped; must exceed the longest field
+    -- (NTSC 262, PAL 312 lines), otherwise PAL would get a second VS per field
+    constant V_TOT_SAFETY : integer := 330;
     signal sof_sync : std_logic_vector(2 downto 0) := (others => '0');
     signal sof_pix  : std_logic;
     signal sof_seen : std_logic := '0';
     signal hx : unsigned(8 downto 0) := (others => '0');
     signal vy : unsigned(8 downto 0) := (others => '0');
+    signal v_pic_top_r : unsigned(8 downto 0) := to_unsigned(V_PIC_TOP, 9);
     signal code_q : std_logic_vector(7 downto 0);
     signal raddr_r : unsigned(11 downto 0) := (others => '0');
     signal pal_r, pal_g, pal_b : std_logic_vector(7 downto 0);
@@ -807,10 +823,17 @@ begin
         if rising_edge(clk_vid) then
             -- stage 0: address
             src_col := hx - H_BP;
-            src_row := vy - V_PIC_TOP;
+            -- first output line follows the machine standard (quasi-static;
+            -- clk_vid is clk_core/4 from the same PLL)
+            if pal = '1' then
+                v_pic_top_r <= to_unsigned(V_PIC_TOP + V_PIC_TOP_PAL_EXTRA, 9);
+            else
+                v_pic_top_r <= to_unsigned(V_PIC_TOP, 9);
+            end if;
+            src_row := vy - v_pic_top_r;
             raddr_r <= src_row(2 downto 0) & src_col;
             if (hx >= H_BP) and (hx < H_BP + H_ACT) and
-               (vy >= V_PIC_TOP) and (vy < V_PIC_TOP + SRC_LINES) then
+               (vy >= v_pic_top_r) and (vy < v_pic_top_r + SRC_LINES) then
                 in_pic := '1';
             else
                 in_pic := '0';
@@ -842,7 +865,7 @@ begin
     palette : entity work.gtia_palette
     port map (
         ATARI_COLOUR => code_q,
-        PAL          => '0',
+        PAL          => pal,
         R_next       => pal_r,
         G_next       => pal_g,
         B_next       => pal_b
@@ -990,7 +1013,7 @@ begin
         HBLANK => open,
         VBLANK => open,
 
-        STEREO  => '0',
+        STEREO  => stereo,
         AUDIO_L => audio_l,
         AUDIO_R => audio_r,
 
@@ -1041,7 +1064,7 @@ begin
         DMA_MEMORY_DATA => open,
 
         RAM_SELECT   => "001",   -- 128 KB
-        PAL          => '0',     -- NTSC
+        PAL          => pal,     -- 0 = NTSC, 1 = PAL
         CLIP_SIDES   => '0',
         RESET_RNMI   => '0',
         ATARI800MODE => '0',     -- XL/XE

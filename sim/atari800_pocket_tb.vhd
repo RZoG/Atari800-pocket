@@ -18,6 +18,12 @@
 --    - capture alignment: reports the Atari line (after SOF) of the first
 --      captured active line, to validate/tune V_PIC_TOP
 --    - the picture is non-black and changes between consecutive frames
+--    - genlock margin: the readout must start a captured row 1..7 lines
+--      after the capture side finished it (8-line ring buffer)
+-- 4. Stereo/PAL options (PAL_MODE, STEREO_MODE generics): the synthetic OS
+--    first writes AUDC1 = $1F (volume-only, vol 15) to $D211, which is the
+--    second POKEY when stereo is on and a mirror of the first one when off.
+--    The audio check expects R /= L (stereo) or R = L, both loud (mono).
 ---------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -29,8 +35,10 @@ generic (
     RUN_FRAMES : integer := 3;
     EMBEDDED_BOOT : integer := 0;  -- 1: skip loader streaming, boot the
                                    -- built-in AltirraOS/BASIC images
-    DISK_FILE : string := ""       -- ATR/XEX image streamed into the disk
+    DISK_FILE : string := "";      -- ATR/XEX image streamed into the disk
                                    -- slot + behavioral PSRAM before boot
+    PAL_MODE : integer := 0;       -- 1: PAL machine (312 lines)
+    STEREO_MODE : integer := 0     -- 1: second POKEY at $D210
 );
 end atari800_pocket_tb;
 
@@ -88,6 +96,16 @@ architecture sim of atari800_pocket_tb is
 
     signal done : boolean := false;
 
+    signal pal_in, stereo_in : std_logic;
+    -- capture side: Atari line (after SOF) of the first active pixel
+    signal cap_first_line : integer := -1;
+    -- expected output frame length in clk_vid cycles
+    function lines_per_field return integer is
+    begin
+        if PAL_MODE = 1 then return 312; else return 262; end if;
+    end function;
+    constant VS_PERIOD : integer := 456 * lines_per_field;
+
     -- synthetic OS ROM byte generator
     function os_byte(i : integer) return std_logic_vector is
     begin
@@ -104,10 +122,19 @@ architecture sim of atari800_pocket_tb is
             when 8      => return x"C0";
             -- RTI stub at $C010 for NMI/IRQ
             when 16     => return x"40";
+            -- reset entry at $C020: AUDC1 = $1F on $D211, then the loop
+            when 32     => return x"A9";  -- LDA #$1F
+            when 33     => return x"1F";
+            when 34     => return x"8D";  -- STA $D211
+            when 35     => return x"11";
+            when 36     => return x"D2";
+            when 37     => return x"4C";  -- JMP $C000
+            when 38     => return x"00";
+            when 39     => return x"C0";
             -- vectors
             when 16378  => return x"10";  -- $FFFA NMI lo
             when 16379  => return x"C0";  -- $FFFB NMI hi
-            when 16380  => return x"00";  -- $FFFC RESET lo
+            when 16380  => return x"20";  -- $FFFC RESET lo
             when 16381  => return x"C0";  -- $FFFD RESET hi
             when 16382  => return x"10";  -- $FFFE IRQ lo
             when 16383  => return x"C0";  -- $FFFF IRQ hi
@@ -116,6 +143,9 @@ architecture sim of atari800_pocket_tb is
     end function;
 
 begin
+    pal_in    <= '1' when PAL_MODE = 1 else '0';
+    stereo_in <= '1' when STEREO_MODE = 1 else '0';
+
     coreclk : process
     begin
         while not done loop
@@ -176,6 +206,8 @@ begin
         cart_ld_addr  => (others => '0'),
         cart_ld_data  => (others => '0'),
         h_pos         => x"08",
+        stereo        => stereo_in,
+        pal           => pal_in,
         disk_size     => disk_size,
         disk_size_tog => disk_size_tog,
         st_req        => st_req,
@@ -459,6 +491,7 @@ begin
                 clks_since_sof := 0;
             end if;
             if dbg_blank = '0' and clks_since_sof > 100 and reported < 3 then
+                cap_first_line <= clks_since_sof / 1824;
                 report "first active pixel at line " &
                     integer'image(clks_since_sof / 1824) &
                     " (+" & integer'image(clks_since_sof mod 1824) & " clks) after SOF";
@@ -483,6 +516,8 @@ begin
         variable ppm_open : boolean := false;
         variable frame_sum : integer := 0;
         variable prev_sum  : integer := -1;
+        variable out_first_line : integer := -1;
+        variable margin : integer;
     begin
         wait until reset_n = '1';
         loop
@@ -490,6 +525,9 @@ begin
             clk_count := clk_count + 1;
 
             if video_de = '1' then
+                if out_first_line < 0 and vs_last >= 0 then
+                    out_first_line := (clk_count - vs_last) / 456;
+                end if;
                 de_in_line := de_in_line + 1;
                 if ppm_open then
                     write(l, integer'image(to_integer(unsigned(video_r))) & " " &
@@ -513,12 +551,26 @@ begin
 
             if video_vs = '1' then
                 if vs_last >= 0 then
+                    margin := out_first_line - cap_first_line;
                     report "frame " & integer'image(frame_no) &
                         ": VS-to-VS = " & integer'image(clk_count - vs_last) &
-                        " clks (want 119472 = 456*262), DE lines = " &
+                        " clks (want " & integer'image(VS_PERIOD) & " = 456*" &
+                        integer'image(lines_per_field) & "), DE lines = " &
                         integer'image(de_lines) &
+                        ", first DE line = " & integer'image(out_first_line) &
+                        " (capture " & integer'image(cap_first_line) &
+                        ", margin " & integer'image(margin) & ")" &
                         ", frame pixel sum = " & integer'image(frame_sum);
                     if frame_no >= 1 then
+                        assert clk_count - vs_last = VS_PERIOD
+                            report "CHECK FAILED: VS-to-VS is not 456 x lines per field"
+                            severity error;
+                        assert de_lines = 240
+                            report "CHECK FAILED: DE lines per frame /= 240"
+                            severity error;
+                        assert margin >= 1 and margin <= 7
+                            report "CHECK FAILED: readout/capture margin outside 1..7 lines"
+                            severity error;
                         assert frame_sum > 0
                             report "frame is all black!" severity error;
                         assert frame_sum /= prev_sum
@@ -548,8 +600,47 @@ begin
                 vs_last := clk_count;
                 de_lines := 0;
                 frame_sum := 0;
+                out_first_line := -1;
             end if;
         end loop;
+    end process;
+
+    -- audio: compare L/R once the stereo prologue has run (after frame 1)
+    audio_check : process
+        variable n, n_diff, n_x : integer := 0;
+        variable l_min, r_min : integer := 65535;
+        variable l_max, r_max : integer := -65536;
+        variable lv, rv : integer;
+    begin
+        wait until reset_n = '1';
+        wait for 20 ms;   -- > 1 field; the prologue runs right after reset
+        while not done loop
+            wait until rising_edge(clk_core) or done;
+            exit when done;
+            if Is_X(audio_l) or Is_X(audio_r) then n_x := n_x + 1; end if;
+            lv := to_integer(signed(audio_l));
+            rv := to_integer(signed(audio_r));
+            if lv < l_min then l_min := lv; end if;
+            if lv > l_max then l_max := lv; end if;
+            if rv < r_min then r_min := rv; end if;
+            if rv > r_max then r_max := rv; end if;
+            if lv /= rv then n_diff := n_diff + 1; end if;
+            n := n + 1;
+        end loop;
+        report "audio: L " & integer'image(l_min) & ".." & integer'image(l_max) &
+               ", R " & integer'image(r_min) & ".." & integer'image(r_max) &
+               ", samples with L/=R: " & integer'image(n_diff) & " of " &
+               integer'image(n) & ", undefined (X/U): " & integer'image(n_x);
+        if n > 0 and EMBEDDED_BOOT = 0 then
+            if STEREO_MODE = 1 then
+                assert n_diff > 0
+                    report "CHECK FAILED: stereo on but L = R" severity error;
+            else
+                assert n_diff = 0
+                    report "CHECK FAILED: stereo off but L /= R" severity error;
+            end if;
+        end if;
+        wait;
     end process;
 
 end sim;
