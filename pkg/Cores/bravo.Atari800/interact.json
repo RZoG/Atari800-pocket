@@ -34,7 +34,9 @@
         "persist": true,
         "writeonly": true,
         "address": "0x64",
-        "defaultval": 0
+        "defaultval": 0,
+        "value": 1,
+        "value_off": 0
       },
       {
         "name": "PAL (50 Hz)",
@@ -44,7 +46,9 @@
         "persist": true,
         "writeonly": true,
         "address": "0x68",
-        "defaultval": 0
+        "defaultval": 0,
+        "value": 1,
+        "value_off": 0
       },
       {
         "name": "Memory size",
