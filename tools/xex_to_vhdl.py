@@ -23,6 +23,8 @@ lines = [f"""-------------------------------------------------------------------
 -- Patch offsets carry the 24-bit total .xex byte length (substituted live).
 -- This build disables BASIC via PORTB at loader start (Pocket boots XEX
 -- with BASIC mapped so the OS attempts the disk boot).
+-- v3: the loader reads the file through the core's fast port
+-- (XEX_FAST_* CPU addresses below, served by atari800_pocket.vhd).
 ---------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -34,6 +36,17 @@ package xex_loader_pkg is
     constant XEX_REMLO_OFF  : integer := {defs['XEX_REMLO_OFF']};
     constant XEX_REMMID_OFF : integer := {defs['XEX_REMMID_OFF']};
     constant XEX_REMHI_OFF  : integer := {defs['XEX_REMHI_OFF']};
+
+    -- fast port: STAT read (bit7 = EOF, bit6 = 1), DATA read (next byte),
+    -- CMD write (START = rewind to byte 0, DONE = back to plain RAM until
+    -- the next reset, PAUSE/RESUME = plain RAM around INITAD calls)
+    constant XEX_FAST_STAT_ADDR : integer := 16#{int(defs['XEX_FAST_STAT_ADDR']):04X}#;
+    constant XEX_FAST_DATA_ADDR : integer := 16#{int(defs['XEX_FAST_DATA_ADDR']):04X}#;
+    constant XEX_FAST_CMD_ADDR  : integer := 16#{int(defs['XEX_FAST_CMD_ADDR']):04X}#;
+    constant XEX_FAST_START     : integer := 16#{int(defs['XEX_FAST_START']):02X}#;
+    constant XEX_FAST_DONE      : integer := 16#{int(defs['XEX_FAST_DONE']):02X}#;
+    constant XEX_FAST_PAUSE     : integer := 16#{int(defs['XEX_FAST_PAUSE']):02X}#;
+    constant XEX_FAST_RESUME    : integer := 16#{int(defs['XEX_FAST_RESUME']):02X}#;
 
     type xex_img_t is array (0 to {size - 1}) of std_logic_vector(7 downto 0);
     constant XEX_LOADER_IMG : xex_img_t := ("""]

@@ -1,44 +1,61 @@
 #!/usr/bin/env python3
-# Assembles the 6502 XEX boot loader and emits firmware/xex_loader.h
+# Assembles the 6502 XEX boot loader and emits xex_loader.h
+# (then: tools/xex_to_vhdl.py xex_loader.h -> rtl/pocket/xex_loader_pkg.vhd)
 #
-# The firmware serves this loader as a *virtual bootable disk* on D1:. The Atari
+# The core serves this loader as a *virtual bootable disk* on D1:. The Atari
 # OS disk-boot reads sectors 1..BLDCNT into RAM at $0700 and JSRs $0706 (load+6).
-# From there the loader pulls the remaining disk sectors (the raw .xex file
-# bytes, 128/sector from FIRSTSEC) via SIOV and processes the binary-load format:
+# From there the loader processes the binary-load format:
 #   - leading $FFFF header / optional $FFFF segment separators
 #   - per-segment start/end address words followed by that many data bytes
 #   - INITAD ($02E2/3): JSR (INITAD) after a segment whose range includes $02E2
 #   - RUNAD  ($02E0/1): JMP (RUNAD) at EOF (preset to the first segment's start
 #                       so files without an explicit RUNAD still auto-run)
-# End-of-file is an exact byte counter (REM) the firmware patches in per file.
 #
-# v2 (compatibility rewrite): the loader keeps ZERO state in zero page and its
-# sector buffer OFF page 6. v1 kept 13 pointers in ZP $CB-$D7 and the buffer in
-# page 6 ($0600); any .xex whose segments loaded into high zero page (very common
-# ML init, e.g. $80-$FF) or page 6 corrupted the running loader -> "works for
-# some, fails for many". v2 holds ALL state in absolute memory inside the loader
-# image and stores bytes via SELF-MODIFYING `STA abs` (no (zp),Y is needed), so
-# its only RAM footprint is the contiguous loader block at $0700.., which
-# DOS-format files already avoid. Validated in py65 (see the failure matrix):
-# zero-page and page-6 collisions fixed; INITAD/RUNAD semantics unchanged.
+# v3 (fast load): the .xex bytes no longer come over SIO. The whole file is
+# already in the Pocket's PSRAM, so the core exposes it through three bytes at
+# the end of the loader block while the loader runs:
+#   FAST_STAT ($07FD) read : bit 7 = end of file, bit 6 = 1 (port present)
+#   FAST_DATA ($07FE) read : next file byte (the core advances its pointer)
+#   FAST_CMD  ($07FF) write: $5A = start at file byte 0, $A5 = done,
+#                            $C3 = pause, $3C = resume (around INITAD calls)
+# While paused and after "done" (written right before JMP (RUNAD)) the three
+# bytes are plain RAM, so init code and the program never see the port; the
+# core re-arms it only at the next Atari reset with a .xex mounted. The store loop is ~34 cycles per byte (~50 KB/s), against
+# ~1.5 KB/s for 128-byte sectors at 19,200 baud.
+# The 24-bit file length is still patched into the image (REM*) for
+# reference; the core reports end of file itself.
+#
+# v2 (compatibility rewrite, kept): ZERO zero-page use and no buffer in page 6.
+# All state lives in absolute memory inside the loader image and bytes are
+# stored via SELF-MODIFYING `STA abs`, so the only RAM footprint is the loader
+# block at $0700-$07FF (2 sectors), which DOS-format binaries avoid anyway.
 #   Limitation that remains: a .xex loading into the loader block itself
-#   ($0700..$08FF) would overwrite the running loader -- but DOS-format binaries
-#   reserve that low region anyway.
+#   would overwrite the running loader.
 #
-# Run:  python3 xex_loader.py   (regenerates xex_loader.h)
+# Run:  python3 xex_loader.py [out.h]
 
 import sys
 LOAD = 0x0700
 
-# Diagnostic build: paint COLBK at milestones and halt at RUNAD (TX is unwired).
+# Diagnostic build: paint COLBK at milestones and halt at RUNAD.
 DIAG  = False
 COLBK = 0x02C8
 
-SIOV   = 0xE459
 RUNAD  = 0x02E0
 INITAD = 0x02E2
+GTIA_COLBK = 0xD01A
 
-# ---- minimal 2-pass assembler (now uses absolute, not zero-page, for state) ---
+# fast port (served by the core, see atari800_pocket.vhd "fast XEX loader")
+IMG_SECTORS = 2
+FAST_STAT = LOAD + IMG_SECTORS * 128 - 3
+FAST_DATA = LOAD + IMG_SECTORS * 128 - 2
+FAST_CMD  = LOAD + IMG_SECTORS * 128 - 1
+CMD_START = 0x5A
+CMD_DONE  = 0xA5
+CMD_PAUSE = 0xC3
+CMD_RESUME = 0x3C
+
+# ---- minimal 2-pass assembler (absolute addressing for all state) ---
 OPC = {
     ('LDA','imm'):0xA9, ('LDA','zp'):0xA5, ('LDA','abs'):0xAD, ('LDA','absx'):0xBD,
     ('STA','abs'):0x8D,
@@ -48,7 +65,9 @@ OPC = {
     ('AND','abs'):0x2D, ('ORA','abs'):0x0D, ('ORA','imm'):0x09,
     ('SBC','imm'):0xE9, ('SBC','abs'):0xED,
     ('SEC','imp'):0x38, ('CLC','imp'):0x18,
+    ('BIT','abs'):0x2C,
     ('BNE','rel'):0xD0, ('BEQ','rel'):0xF0, ('BCC','rel'):0x90, ('BCS','rel'):0xB0,
+    ('BMI','rel'):0x30, ('BVS','rel'):0x70,
     ('JMP','abs'):0x4C, ('JMP','ind'):0x6C, ('JSR','abs'):0x20, ('RTS','imp'):0x60,
     ('LDY','imm'):0xA0,
 }
@@ -61,7 +80,7 @@ def assemble(prog):
         else: pc += SIZE[it[1]]
     def v(o):
         if isinstance(o, str):
-            if o.startswith('@'): return 0           # firmware-patched immediate
+            if o.startswith('@'): return 0           # core-patched value
             if '+' in o:                             # label+offset (self-mod operands)
                 base, off = o.split('+'); return labels[base] + int(off)
             return labels[o]
@@ -97,47 +116,24 @@ prog = [
     L('boot6'),
     i('JMP','abs','start'),                          # OS JSRs here after loading
 
-    # ---- getbyte: A=next stream byte, C=1 on EOF. clobbers A,X ----
+    # ---- getbyte (header words only): A=next byte, C=1 on EOF ----
     L('getbyte'),
-    i('LDA','abs','REMLO'), i('ORA','abs','REMMID'), i('ORA','abs','REMHI'),
-    i('BNE','rel','gb_ok'),
-    i('SEC','imp'), i('RTS','imp'),
-    L('gb_ok'),
-    i('LDA','abs','REMLO'), i('SEC','imp'), i('SBC','imm',1), i('STA','abs','REMLO'),
-    i('LDA','abs','REMMID'), i('SBC','imm',0), i('STA','abs','REMMID'),
-    i('LDA','abs','REMHI'), i('SBC','imm',0), i('STA','abs','REMHI'),
-    i('LDA','abs','BUFIDX'), i('CMP','imm',128), i('BCC','rel','gb_have'),
-    i('JSR','abs','readsec'),
-    i('LDA','imm',0), i('STA','abs','BUFIDX'),
-    L('gb_have'),
-    i('LDA','abs','BUFIDX'), i('TAX','imp'),
-    i('INC','abs','BUFIDX'),
-    i('LDA','absx','BUF'),
+    i('BIT','abs',FAST_STAT), i('BMI','rel','gb_eof'),
+    i('LDA','abs',FAST_DATA),
     i('CLC','imp'), i('RTS','imp'),
-
-    # ---- readsec: read sector SECLO/HI into BUF via SIOV; inc sector ----
-    L('readsec'),
-    i('LDA','imm',0x31), i('STA','abs',0x0300),       # DDEVIC = $31 (D:)
-    i('LDA','imm',0x01), i('STA','abs',0x0301),       # DUNIT  = 1
-    i('LDA','imm',0x52), i('STA','abs',0x0302),       # DCOMND = read
-    i('LDA','imm',0x40), i('STA','abs',0x0303),       # DSTATS = read direction
-    i('LDA','imm','@BUFLO'), i('STA','abs',0x0304),   # DBUFLO (patched: BUF & FF)
-    i('LDA','imm','@BUFHI'), i('STA','abs',0x0305),   # DBUFHI (patched: BUF >> 8)
-    i('LDA','imm',0x1F), i('STA','abs',0x0306),       # DTIMLO
-    i('LDA','imm',0x80), i('STA','abs',0x0308),       # DBYTLO = 128
-    i('LDA','imm',0x00), i('STA','abs',0x0309),       # DBYTHI
-    i('LDA','abs','SECLO'), i('STA','abs',0x030A),    # DAUX1
-    i('LDA','abs','SECHI'), i('STA','abs',0x030B),    # DAUX2
-    i('JSR','abs',SIOV),
-    i('INC','abs','SECLO'), i('BNE','rel','rs_done'),
-    i('INC','abs','SECHI'),
-    L('rs_done'),
-    *([i('LDA','imm',0xC8), i('STA','abs',COLBK)] if DIAG else []),
-    i('RTS','imp'),
+    L('gb_eof'),
+    i('SEC','imp'), i('RTS','imp'),
 
     # ---- do_init: JSR (INITAD) — init code RTSes back to our caller ----
     L('do_init'),
     i('JMP','ind',INITAD),
+
+    # ---- end of file: close the port and run (kept near the branches) ----
+    L('run'),
+    # close the fast port: $07FD-$07FF become plain RAM for the program
+    i('LDA','imm',CMD_DONE), i('STA','abs',FAST_CMD),
+    *([i('LDA','imm',0x84), i('STA','abs',COLBK), L('dhalt'), i('JMP','abs','dhalt')]
+      if DIAG else [i('JMP','ind',RUNAD)]),
 
     # ---- start ----
     L('start'),
@@ -146,12 +142,13 @@ prog = [
     # $A000-$BFFF. Needed because the Pocket core boots XEX with BASIC
     # mapped (AltirraOS only disk-boots when the $BFFD flag asks for it).
     i('LDA','abs',0xD301), i('ORA','imm',0x02), i('STA','abs',0xD301),
-    i('LDA','imm','@FIRSTSEC'), i('STA','abs','SECLO'),
-    i('LDA','imm',0), i('STA','abs','SECHI'),
-    i('LDA','imm','@REMLO'),  i('STA','abs','REMLO'),
-    i('LDA','imm','@REMMID'), i('STA','abs','REMMID'),
-    i('LDA','imm','@REMHI'),  i('STA','abs','REMHI'),
-    i('LDA','imm',128), i('STA','abs','BUFIDX'),       # force buffer refill
+    # open the fast port at file byte 0; it answers with bit 6 set
+    i('LDA','imm',CMD_START), i('STA','abs',FAST_CMD),
+    i('BIT','abs',FAST_STAT), i('BVS','rel','port_ok'),
+    # no port (should not happen): red screen instead of loading garbage
+    i('LDA','imm',0x34), i('STA','abs',GTIA_COLBK),
+    L('halt'), i('JMP','abs','halt'),
+    L('port_ok'),
     i('LDA','imm',1),   i('STA','abs','FIRSTF'),
 
     # ---- segment loop ----
@@ -173,8 +170,10 @@ prog = [
     # self-modifying store pointer := segment start
     i('LDA','abs','SSTLO'), i('STA','abs','store_op+1'),
     i('LDA','abs','SSTHI'), i('STA','abs','store_op+2'),
+    # data loop: getbyte inlined (end of file inside a segment -> run, as v2)
     L('seg_store'),
-    i('JSR','abs','getbyte'), i('BCS','rel','run'),
+    i('BIT','abs',FAST_STAT), i('BMI','rel','run'),
+    i('LDA','abs',FAST_DATA),
     L('store_op'),
     i('STA','abs',0x0000),                            # operand self-modified to dst
     # dst == end ?
@@ -182,15 +181,13 @@ prog = [
     i('LDA','abs','store_op+2'), i('CMP','abs','ENDHI'), i('BNE','rel','seg_inc'),
     # segment complete -> INITAD?
     i('JSR','abs','seg_has_init'), i('BCC','rel','nextseg'),
+    i('LDA','imm',CMD_PAUSE), i('STA','abs',FAST_CMD),
     i('JSR','abs','do_init'),
+    i('LDA','imm',CMD_RESUME), i('STA','abs',FAST_CMD),
     i('JMP','abs','nextseg'),
     L('seg_inc'),
     i('INC','abs','store_op+1'), i('BNE','rel','seg_store'),
     i('INC','abs','store_op+2'), i('JMP','abs','seg_store'),
-
-    L('run'),
-    *([i('LDA','imm',0x84), i('STA','abs',COLBK), L('halt'), i('JMP','abs','halt')]
-      if DIAG else [i('JMP','ind',RUNAD)]),
 
     # ---- seg_has_init: C=1 iff $02E2 lies within [SST..END] ----
     L('seg_has_init'),
@@ -204,46 +201,45 @@ prog = [
     L('shi_no'),
     i('CLC','imp'), i('RTS','imp'),
 
-    # ---- absolute working state (was ZP $CB-$D7 in v1) ----
-    L('BUFIDX'), b(0),
-    L('SECLO'),  b(0), L('SECHI'), b(0),
-    L('REMLO'),  b(0), L('REMMID'),b(0), L('REMHI'), b(0),
+    # ---- absolute working state ----
     L('ENDLO'),  b(0), L('ENDHI'), b(0),
     L('SSTLO'),  b(0), L('SSTHI'), b(0),
     L('FIRSTF'), b(0),
-
-    # ---- 128-byte sector buffer, inside the loader image (off page 6) ----
-    L('BUF'),
-    *[b(0) for _ in range(128)],
+    # 24-bit file length, patched in by the core (informational in v3)
+    L('REMLO'),  b('@REMLO'), L('REMMID'), b('@REMMID'), L('REMHI'), b('@REMHI'),
 ]
 
 code, labels, patch = assemble(prog)
 
-# Build-time constants. Buffer + state live inside the loaded image.
-BUF_ADDR = labels['BUF']
-BLDCNT   = (len(code) + 127) // 128
-FIRSTSEC = BLDCNT + 1
-code[patch['@BLDCNT']]   = BLDCNT
-code[patch['@FIRSTSEC']] = FIRSTSEC
-code[patch['@BUFLO']]    = BUF_ADDR & 0xFF
-code[patch['@BUFHI']]    = (BUF_ADDR >> 8) & 0xFF
+BLDCNT   = IMG_SECTORS
+FIRSTSEC = BLDCNT + 1          # the core still serves the file from here over SIO
+assert len(code) <= FAST_STAT - LOAD, f"loader ({len(code)} bytes) overlaps the fast port"
+code[patch['@BLDCNT']] = BLDCNT
 
-img = code + [0] * (BLDCNT * 128 - len(code))         # pad to whole sectors
+img = code + [0] * (BLDCNT * 128 - len(code))         # port bytes stay 0 in RAM
 
 out = sys.argv[1] if len(sys.argv) > 1 else "xex_loader.h"
 with open(out, 'w') as f:
     f.write("// Generated by xex_loader.py - DO NOT EDIT.\n")
-    f.write("// 6502 binary-load boot loader served as a virtual D1: disk (v2: no ZP, buffer off page 6).\n\n")
+    f.write("// 6502 binary-load boot loader served as a virtual D1: disk (v3: fast port).\n\n")
     f.write(f"#define XEX_BLDCNT     {BLDCNT}    // loader size in 128-byte sectors\n")
     f.write(f"#define XEX_FIRSTSEC   {FIRSTSEC}    // first sector carrying .xex bytes\n")
     f.write(f"#define XEX_IMG_SIZE   {len(img)}\n")
     f.write(f"#define XEX_REMLO_OFF  {patch['@REMLO']}    // patch offsets for the 24-bit\n")
-    f.write(f"#define XEX_REMMID_OFF {patch['@REMMID']}    // remaining-byte length\n")
-    f.write(f"#define XEX_REMHI_OFF  {patch['@REMHI']}\n\n")
+    f.write(f"#define XEX_REMMID_OFF {patch['@REMMID']}    // file length\n")
+    f.write(f"#define XEX_REMHI_OFF  {patch['@REMHI']}\n")
+    f.write(f"#define XEX_FAST_STAT_ADDR {FAST_STAT}    // fast port (CPU addresses)\n")
+    f.write(f"#define XEX_FAST_DATA_ADDR {FAST_DATA}\n")
+    f.write(f"#define XEX_FAST_CMD_ADDR  {FAST_CMD}\n")
+    f.write(f"#define XEX_FAST_START     {CMD_START}\n")
+    f.write(f"#define XEX_FAST_DONE      {CMD_DONE}\n")
+    f.write(f"#define XEX_FAST_PAUSE     {CMD_PAUSE}\n")
+    f.write(f"#define XEX_FAST_RESUME    {CMD_RESUME}\n\n")
     f.write("static unsigned char xex_loader_img[XEX_IMG_SIZE] = {\n")
     for r in range(0, len(img), 12):
         f.write("    " + ",".join(f"0x{x:02x}" for x in img[r:r+12]) + ",\n")
     f.write("};\n")
 
-print(f"loader {len(code)} bytes, BLDCNT={BLDCNT}, FIRSTSEC={FIRSTSEC}, BUF=${BUF_ADDR:04X}, "
+print(f"loader {len(code)} bytes, BLDCNT={BLDCNT}, FIRSTSEC={FIRSTSEC}, "
+      f"fast port ${FAST_STAT:04X}-${FAST_CMD:04X}, "
       f"REM offsets={patch['@REMLO']}/{patch['@REMMID']}/{patch['@REMHI']}")

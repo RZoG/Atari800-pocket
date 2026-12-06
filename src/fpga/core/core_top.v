@@ -308,7 +308,7 @@ end
 // runtime settings, latched on clk_74a from interact.json writes
     reg  [3:0]      arm_stretch = 0;    // clk_74a pulses are too short for the
     wire            soft_reset_arm = (arm_stretch != 0);   // 28.7 MHz sampler:
-    reg             disk_boot_arm = 0;                     // stretch to ~8 cycles
+                                                           // stretch to ~8 cycles
     reg             boot_basic = 0;     // 0 = boot-window Option held: self-test/cart
     reg  [7:0]      h_pos = 8'd12;      // capture-skip pixels (picture moves left);
                                         // 12 = centered (hardware-tuned on the Pocket)
@@ -328,8 +328,6 @@ always @(posedge clk_74a) begin
         cart_detach_stretch <= cart_detach_stretch - 1'b1;
     if(disk_detach_stretch != 0)
         disk_detach_stretch <= disk_detach_stretch - 1'b1;
-    if(disk_boot_arm)
-        arm_stretch <= 4'hF;
     if(bridge_wr) begin
         casex(bridge_addr)
         32'h00000050: begin
@@ -571,9 +569,10 @@ synch_3 s04(soft_reset_arm, soft_reset_arm_s, clk_core);
 
     reg  [23:0] soft_reset_cnt = 0;
     reg         soft_reset_arm_d = 0;
+    wire        prompt_reset_req;       // "RESET ATARI?" answered with A
 always @(posedge clk_core) begin
     soft_reset_arm_d <= soft_reset_arm_s;
-    if(soft_reset_arm_s && ~soft_reset_arm_d) begin
+    if((soft_reset_arm_s && ~soft_reset_arm_d) || prompt_reset_req) begin
         soft_reset_cnt <= 24'hFFFFFF;   // ~0.6 s of reset at 28.7 MHz
     end else if(soft_reset_cnt != 0) begin
         soft_reset_cnt <= soft_reset_cnt - 1'b1;
@@ -705,6 +704,32 @@ data_loader #(
 );
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// reset prompt trigger: a cartridge (slot 2) or disk (slot 3) load started
+// from the menu while the core runs (host reset_n high; the initial loads at
+// startup happen in reset and boot the machine anyway). Both the write
+// request (0082) and the slot update (008A) count; the wrapper restarts its
+// wait on each and shows the question once the load stream is quiet.
+////////////////////////////////////////////////////////////////////////////////////////
+
+    reg  [3:0]  ask_stretch = 0;
+    reg         ds_reqw_d = 0, ds_upd_d = 0;
+    wire        load_ask_74 = (ask_stretch != 0);
+always @(posedge clk_74a) begin
+    ds_reqw_d <= dataslot_requestwrite;
+    ds_upd_d  <= dataslot_update;
+    if(ask_stretch != 0)
+        ask_stretch <= ask_stretch - 1'b1;
+    if(reset_n &&
+       ((dataslot_requestwrite && !ds_reqw_d &&
+         (dataslot_requestwrite_id == 16'd2 || dataslot_requestwrite_id == 16'd3)) ||
+        (dataslot_update && !ds_upd_d &&
+         (dataslot_update_id == 16'd2 || dataslot_update_id == 16'd3))))
+        ask_stretch <= 4'hF;
+end
+    wire load_ask_s;
+synch_3 s16(load_ask_74, load_ask_s, clk_core);
+
+////////////////////////////////////////////////////////////////////////////////////////
 // disk slot size: on dataslot_update (re-pick) take the size directly; after the
 // initial load (allcomplete) poll the datatable (registered addr AND output = the
 // value arrives 2 reads later; sizes may populate late, so retry for ~2 s).
@@ -717,8 +742,6 @@ data_loader #(
     assign datatable_data = 32'h0;
 
     wire [3:0]  sio_mounted;
-    wire        disk_mounted_74;
-synch_3 s09(sio_mounted[3], disk_mounted_74, clk_74a);
 
     reg  [23:0] disk_size_74 = 0;
     reg         disk_size_tog_74 = 0;
@@ -730,17 +753,14 @@ synch_3 s09(sio_mounted[3], disk_mounted_74, clk_74a);
 always @(posedge clk_74a) begin
     allcomplete_d <= dataslot_allcomplete;
     dt_lat <= {dt_lat[0], 1'b0};
-    disk_boot_arm <= 0;
 
     if(dataslot_update && dataslot_update_id == 16'd3) begin
         disk_size_74     <= dataslot_update_size[23:0];
         disk_size_tog_74 <= ~disk_size_tog_74;
         dt_tries <= 0;
-        // first disk mounted into a running machine: cold-boot it so the OS
-        // runs its disk boot. A disk picked while one is mounted is a hot
-        // swap (multi-disk games) and must NOT reset.
-        if(!disk_mounted_74)
-            disk_boot_arm <= 1;
+        // no automatic reset here any more: the wrapper asks
+        // "RESET ATARI?" after every cartridge/disk load from the menu
+        // (A = cold boot, B = keep running, e.g. a multi-disk swap)
     end else if(dataslot_allcomplete && ~allcomplete_d) begin
         dt_tries <= 5'd20;         // start the poll sequence
         dt_wait  <= 22'd4;
@@ -1051,6 +1071,9 @@ atari800_pocket atari (
 
     .disk_act       ( ),
 
+    .load_ask       ( load_ask_s ),
+    .reset_req      ( prompt_reset_req ),
+
     .dbg_sio_cmd_ready ( ),
     .dbg_sio_cmd_bytes ( ),
     .dbg_sio_tx_pulse  ( ),
@@ -1063,7 +1086,8 @@ atari800_pocket atari (
     .dbg_mem_addr   ( ),
     .dbg_mem_write  ( ),
     .dbg_mem_rdata  ( ),
-    .dbg_mem_wdata  ( )
+    .dbg_mem_wdata  ( ),
+    .dbg_prompt     ( )
 );
 
 

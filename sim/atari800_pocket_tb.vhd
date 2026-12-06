@@ -30,13 +30,26 @@
 --        the RAM_SIZE mode through PORTB, reads them all back, checks that
 --        main memory at $4000 survived. Banks above 128 KB go through the
 --        xr_* port into a behavioral PSRAM with XRAM_LAT cycles of latency.
---    2 = stereo POKEY detection, three common ways: SKCTL init + RANDOM,
---        timer IRQ status (IRQST) and a real CPU IRQ from the $D21x timer.
+--    2 = stereo POKEY detection, four common ways: SKCTL init + RANDOM,
+--        timer IRQ status (IRQST), a real CPU IRQ from the $D21x timer, and
+--        the CHAONG intro's check (POKEY1 held in init, RANDOM1 stuck).
+--    3 = fast XEX load: DISK_FILE is a .xex (run_sim.sh builds one with
+--        make_test_xex.py); a stand-in for the OS disk boot copies the
+--        generated boot loader to $0700 and JSRs $0706, the loader pulls the
+--        file through the core's fast port, and the loaded program checks
+--        its data, its INITAD call and the port pause, then reports in
+--        $0600-$0603. The START/DONE command writes time the load.
+--    4 = reset prompt: load_ask pulses as core_top does after a menu load.
+--        The box must appear once the load stream is quiet (the wait is
+--        shortened here), an A that is still down from the menu must not
+--        answer it, A after a release must request a reset, B must close it
+--        without one. The box stays up across frame 1 (frame1.ppm).
 ---------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use std.textio.all;
+use work.xex_loader_pkg.all;
 
 entity atari800_pocket_tb is
 generic (
@@ -48,7 +61,9 @@ generic (
     PAL_MODE : integer := 0;       -- 1: PAL machine (312 lines)
     STEREO_MODE : integer := 0;    -- 1: second POKEY at $D210
     RAM_SIZE : integer := 1;       -- RAM_SELECT code (1 = 128K ... 6 = 1088K)
-    TEST_PROG : integer := 0;      -- 0 colour loop, 1 RAM banks, 2 stereo detect
+    TEST_PROG : integer := 0;      -- 0 colour loop, 1 RAM banks, 2 stereo
+                                   -- detect, 3 fast XEX load (needs DISK_FILE),
+                                   -- 4 reset prompt
     XRAM_LAT : integer := 8        -- extended-RAM PSRAM latency, clk_core cycles
                                    -- (core_top glue + psram.sv at 28.6875 MHz)
 );
@@ -116,6 +131,11 @@ architecture sim of atari800_pocket_tb is
     signal xr_wdata, xr_rdata : std_logic_vector(15 downto 0) := (others => '0');
     signal xr_be    : std_logic_vector(1 downto 0);
     signal xr_count : integer := 0;
+    -- reset prompt (TEST_PROG 4)
+    signal tb_joy1_n : std_logic_vector(4 downto 0) := "11111";
+    signal tb_key_return : std_logic := '0';
+    signal load_ask, reset_req, dbg_prompt : std_logic := '0';
+    signal reset_req_count : integer := 0;
     -- capture side: Atari line (after SOF) of the first active pixel
     signal cap_first_line : integer := -1;
     -- expected output frame length in clk_vid cycles
@@ -234,8 +254,40 @@ architecture sim of atari800_pocket_tb is
         x"8D", x"12", x"06",                -- C376 STA $0612
         x"AD", x"1F", x"D2",                -- C379 LDA SKSTAT2
         x"8D", x"13", x"06",                -- C37C STA $0613
-        x"A9", x"AA", x"8D", x"00", x"06",  -- C37F done marker
-        x"4C", x"00", x"C0");               -- C384 JMP $C000
+        -- D: the CHAONG intro's check (Slight, 2026), byte for byte: hold
+        -- POKEY1 in init, toggle SKCTL2, then RANDOM1 must stay $FF over
+        -- 256 reads (on a mono machine $D21F is SKCTL1 and frees it)
+        x"A2", x"00",                       -- C37F LDX #0
+        x"8E", x"0F", x"D2",                -- C381 STX SKCTL1
+        x"8E", x"1F", x"D2",                -- C384 STX SKCTL2
+        x"A0", x"03",                       -- C387 LDY #3
+        x"8C", x"1F", x"D2",                -- C389 STY SKCTL2
+        x"8D", x"0A", x"D4",                -- C38C STA WSYNC
+        x"8D", x"0A", x"D4",                -- C38F STA WSYNC
+        x"A9", x"FF",                       -- C392 LDA #$FF
+        x"2D", x"0A", x"D2",                -- C394 AND RANDOM1
+        x"E8",                              -- C397 INX
+        x"D0", x"FA",                       -- C398 BNE C394
+        x"C9", x"FF",                       -- C39A CMP #$FF
+        x"D0", x"01",                       -- C39C BNE C39F
+        x"E8",                              -- C39E INX (X = 1: stereo)
+        x"8E", x"14", x"06",                -- C39F STX $0614
+        x"8D", x"15", x"06",                -- C3A2 STA $0615 (AND of RANDOM1)
+        x"A9", x"03", x"8D", x"0F", x"D2",  -- C3A5 SKCTL1 = 3
+        x"A9", x"AA", x"8D", x"00", x"06",  -- C3AA done marker
+        x"4C", x"00", x"C0");               -- C3AF JMP $C000
+
+    -- TEST_PROG 3 at $C400: stand-in for the OS disk boot of the virtual
+    -- XEX boot disk (sectors 1..XEX_BLDCNT -> $0700, then JSR $0706). The
+    -- loader image sits in this ROM at $C500.
+    constant FASTLD_PRG : byte_arr := (
+        x"A2", x"FF", x"9A",                -- C400 LDX #$FF / TXS
+        x"A2", x"00",                       -- C403 LDX #0
+        x"BD", x"00", x"C5",                -- C405 LDA $C500,X
+        x"9D", x"00", x"07",                -- C408 STA $0700,X
+        x"E8", x"D0", x"F7",                -- C40B INX / BNE $C405
+        x"20", x"06", x"07",                -- C40E JSR $0706 (never returns)
+        x"4C", x"11", x"C4");               -- C411 JMP *
 
     -- banks of the RAM_SELECT mode (above the base 64K) and the PORTB value
     -- that selects bank b for CPU access (bit 4 = 0, OS ROM on, self-test off)
@@ -274,6 +326,7 @@ architecture sim of atari800_pocket_tb is
         case TEST_PROG is
             when 1      => return x"C1";
             when 2      => return x"C3";
+            when 3      => return x"C4";
             when others => return x"C0";
         end case;
     end function;
@@ -291,6 +344,10 @@ architecture sim of atari800_pocket_tb is
             return portb_for(i - 16#200#);
         elsif i >= 16#300# and i < 16#300# + STTEST_PRG'length then
             return STTEST_PRG(i - 16#300#);
+        elsif i >= 16#400# and i < 16#400# + FASTLD_PRG'length then
+            return FASTLD_PRG(i - 16#400#);
+        elsif i >= 16#500# and i < 16#500# + XEX_IMG_SIZE then
+            return XEX_LOADER_IMG(i - 16#500#);
         end if;
         case i is
             -- program at $C000 (OS offset 0)
@@ -350,7 +407,7 @@ begin
     end process;
 
     dut : entity work.atari800_pocket
-    generic map ( V_PIC_TOP => 20 )
+    generic map ( V_PIC_TOP => 20, PROMPT_QUIET_BITS => 12 )
     port map (
         clk_core => clk_core,
         clk_vid  => clk_vid,
@@ -371,12 +428,12 @@ begin
         audio_l => audio_l,
         audio_r => audio_r,
 
-        joy1_n        => "11111",
+        joy1_n        => tb_joy1_n,
         joy2_n        => "11111",
         consol_start  => '0',
         consol_select => '0',
         consol_option => '0',
-        key_return    => '0',
+        key_return    => tb_key_return,
         key_space     => '0',
         cart_detach   => '0',
         disk_detach   => '0',
@@ -410,6 +467,8 @@ begin
         xr_rdata      => xr_rdata,
         xr_ack        => xr_ack,
         disk_act      => disk_act,
+        load_ask      => load_ask,
+        reset_req     => reset_req,
 
         dbg_sio_cmd_ready => dbg_sio_cmd_ready,
         dbg_sio_cmd_bytes => dbg_sio_cmd_bytes,
@@ -424,8 +483,64 @@ begin
         dbg_mem_addr  => dbg_mem_addr,
         dbg_mem_write => dbg_mem_write,
         dbg_mem_rdata => dbg_mem_rdata,
-        dbg_mem_wdata => dbg_mem_wdata
+        dbg_mem_wdata => dbg_mem_wdata,
+        dbg_prompt    => dbg_prompt
     );
+
+    -- reset prompt test (TEST_PROG 4); the times put the box across the
+    -- frame1.ppm dump of a 3-frame run
+    reqcount : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            if reset_req = '1' then
+                reset_req_count <= reset_req_count + 1;
+            end if;
+        end if;
+    end process;
+
+    prompttest : process
+        variable t0 : time;
+    begin
+        if TEST_PROG /= 4 then
+            wait;
+        end if;
+        wait until reset_n = '1';
+        wait for 2 ms;
+        -- 1. load from the menu with A still held from confirming the file
+        tb_joy1_n(4) <= '0';
+        load_ask <= '1'; wait for 1 us; load_ask <= '0';
+        t0 := now;
+        wait until dbg_prompt = '1' for 5 ms;
+        assert dbg_prompt = '1' report "CHECK FAILED: reset prompt did not appear" severity error;
+        report "RESET PROMPT: shown " & integer'image((now - t0) / 1 us) & " us after the load request";
+        wait for 1 ms;
+        assert reset_req_count = 0
+            report "CHECK FAILED: A held over from the menu answered the prompt" severity error;
+        assert dbg_prompt = '1' report "CHECK FAILED: prompt closed by a held button" severity error;
+        tb_joy1_n(4) <= '1';
+        -- 2. leave it up across frame 1, then answer A
+        wait for 50 ms;
+        assert dbg_prompt = '1' report "CHECK FAILED: prompt closed on its own" severity error;
+        tb_joy1_n(4) <= '0'; wait for 200 us; tb_joy1_n(4) <= '1';
+        wait for 100 us;
+        assert reset_req_count = 1
+            report "CHECK FAILED: A did not request a reset (count " &
+                   integer'image(reset_req_count) & ")" severity error;
+        assert dbg_prompt = '0' report "CHECK FAILED: prompt still up after A" severity error;
+        -- 3. another load, answered B: no reset
+        load_ask <= '1'; wait for 1 us; load_ask <= '0';
+        wait until dbg_prompt = '1' for 5 ms;
+        assert dbg_prompt = '1' report "CHECK FAILED: prompt did not appear again" severity error;
+        wait for 200 us;
+        tb_key_return <= '1'; wait for 200 us; tb_key_return <= '0';
+        wait for 100 us;
+        assert dbg_prompt = '0' report "CHECK FAILED: prompt still up after B" severity error;
+        assert reset_req_count = 1
+            report "CHECK FAILED: B requested a reset" severity error;
+        report "RESET PROMPT: done, reset requests = " & integer'image(reset_req_count) &
+               " (want 1)";
+        wait;
+    end process;
 
     -- memory transaction trace -> mem_trace.log (full boot, capped)
     memtrace : process
@@ -495,6 +610,10 @@ begin
         variable res : byte_arr(0 to 31) := (others => x"FF");
         variable idx : integer;
         variable expect : std_logic_vector(7 downto 0);
+        variable t_start, t_done : time := 0 ns;
+        variable cmds : string(1 to 16) := (others => ' ');
+        variable ncmd : integer := 0;
+        variable cpu_cycles, kbps : integer;
     begin
         wait until reset_n = '1';
         loop
@@ -504,6 +623,20 @@ begin
                dbg_mem_addr(24 downto 5) = x"00030" then
                 idx := to_integer(unsigned(dbg_mem_addr(4 downto 0)));
                 res(idx) := dbg_mem_wdata;
+            end if;
+            -- fast XEX port commands ($07FF)
+            if dbg_mem_done = '1' and dbg_mem_write = '1' and
+               unsigned(dbg_mem_addr) = to_unsigned(XEX_FAST_CMD_ADDR, 25) then
+                -- (the loader copy itself writes the image's $00 there)
+                if ncmd < 8 and dbg_mem_wdata /= x"00" then
+                    cmds(2*ncmd + 1 to 2*ncmd + 2) := hex(dbg_mem_wdata);
+                    ncmd := ncmd + 1;
+                end if;
+                if unsigned(dbg_mem_wdata) = to_unsigned(XEX_FAST_START, 8) then
+                    t_start := now;
+                elsif unsigned(dbg_mem_wdata) = to_unsigned(XEX_FAST_DONE, 8) then
+                    t_done := now;
+                end if;
             end if;
         end loop;
         if TEST_PROG = 1 then
@@ -527,12 +660,35 @@ begin
             if STEREO_MODE = 1 then expect := x"01"; else expect := x"00"; end if;
             report "STEREO DETECT (STEREO=" & integer'image(STEREO_MODE) & "): " &
                    "RANDOM/SKCTL=" & hex(res(16)) & " IRQST=" & hex(res(17)) &
-                   " CPU-IRQ=" & hex(res(18)) &
+                   " CPU-IRQ=" & hex(res(18)) & " CHAONG=" & hex(res(20)) &
+                   " (RANDOM1 AND=$" & hex(res(21)) & ")" &
                    " SKSTAT@D21F=$" & hex(res(19)) & ", done=$" & hex(res(0));
             assert res(0) = x"AA" report "CHECK FAILED: detection program did not finish" severity error;
             assert res(16) = expect report "CHECK FAILED: RANDOM/SKCTL method" severity error;
             assert res(17) = expect report "CHECK FAILED: IRQST method" severity error;
             assert res(18) = expect report "CHECK FAILED: CPU IRQ method" severity error;
+            assert res(20) = expect report "CHECK FAILED: CHAONG method (SKCTL1 init, RANDOM1)" severity error;
+        elsif TEST_PROG = 3 then
+            report "FAST XEX LOAD: result $" & hex(res(0)) & ", init $" & hex(res(1)) &
+                   ", data sum $" & hex(res(2)) & ", port read during init $" & hex(res(3)) &
+                   ", port commands: " & cmds(1 to 2*ncmd);
+            if t_done > t_start and t_start > 0 ns then
+                -- CPU clock = clk_core / 16
+                cpu_cycles := (t_done - t_start) / (16 * TCLK);
+                kbps := to_integer(unsigned(disk_size)) * 1000 / ((t_done - t_start) / 1 us);
+                report "FAST XEX LOAD: " & integer'image(to_integer(unsigned(disk_size))) &
+                       " bytes in " & integer'image(cpu_cycles) & " CPU cycles (" &
+                       integer'image(cpu_cycles / to_integer(unsigned(disk_size))) &
+                       " per byte, ~" & integer'image(kbps) & " KB/s without ANTIC DMA)";
+            end if;
+            assert res(0) = x"AA"
+                report "CHECK FAILED: loaded program reported $" & hex(res(0)) &
+                       " (want $AA; $FF = it never ran)" severity error;
+            assert res(1) = x"11" report "CHECK FAILED: INITAD segment was not called" severity error;
+            assert res(3) = x"00" report "CHECK FAILED: fast port not paused during INITAD" severity error;
+            assert cmds(1 to 8) = "5AC33CA5"
+                report "CHECK FAILED: port command sequence " & cmds(1 to 2*ncmd) &
+                       " (want 5A C3 3C A5)" severity error;
         end if;
         wait;
     end process;
@@ -747,6 +903,10 @@ begin
         end loop;
 
         wait for 100*TCLK;
+        if TEST_PROG = 3 and not disk_loaded then
+            wait until disk_loaded;   -- the .xex must be mounted before boot
+            wait for 100*TCLK;
+        end if;
         report "=== releasing reset ===";
         reset_n <= '1';
 

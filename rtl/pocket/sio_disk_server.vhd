@@ -73,7 +73,10 @@ port (
     dbg_cmd_bytes : out std_logic_vector(39 downto 0);
     dbg_tx_pulse  : out std_logic;
     dbg_tx_data   : out std_logic_vector(7 downto 0);
-    dbg_mounted   : out std_logic_vector(3 downto 0)
+    dbg_mounted   : out std_logic_vector(3 downto 0);
+
+    -- length of the mounted file in bytes (fast XEX loader port)
+    file_size_o   : out std_logic_vector(23 downto 0)
 );
 end sio_disk_server;
 
@@ -179,6 +182,7 @@ begin
     dbg_tx_pulse  <= h_en and h_wr when h_addr = "00000" else '0';
     dbg_tx_data   <= h_wdata;
     dbg_mounted   <= mounted & is_xfd & is_xex & is_atr;
+    file_size_o   <= std_logic_vector(file_size);
 
     ------------------------------------------------------------------------
     -- mount state from the load stream

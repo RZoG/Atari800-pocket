@@ -4,7 +4,8 @@
 # Usage: ./run_sim.sh [run_frames] [embedded_boot] [disk_file]
 # Extra testbench generics via env: PAL=1 (PAL machine), STEREO=1,
 # RAM=<RAM_SELECT code 0..6>, TEST=1 (extended-RAM banks) / TEST=2 (stereo
-# POKEY detection)
+# POKEY detection) / TEST=3 (fast XEX load; builds fastload_test.xex with
+# make_test_xex.py unless a disk_file is given) / TEST=4 (reset prompt)
 set -e
 cd "$(dirname "$0")"
 
@@ -25,6 +26,11 @@ DISK=${3:-}
 WORK=${WORK:-work}   # separate dirs allow parallel runs
 mkdir -p "$WORK"
 cd "$WORK"
+
+if [ "$TEST" = 3 ] && [ -z "$DISK" ]; then
+    python3 ../make_test_xex.py fastload_test.xex
+    DISK=fastload_test.xex
+fi
 
 A8=$RTL/common/a8core
 CMP=$RTL/common/components
@@ -81,6 +87,7 @@ $A8/internalromram.vhd
 $A8/atari800core.vhd
 $A8/atari800core_simple_sdram.vhd
 $PKT/xex_loader_pkg.vhd
+$PKT/osd_text_pkg.vhd
 $PKT/sio_disk_server.vhd
 $PKT/default_roms_pkg.vhd
 $PKT/atari800_pocket.vhd

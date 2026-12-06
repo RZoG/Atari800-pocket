@@ -28,10 +28,16 @@ cycle-exact 6502C, ANTIC, GTIA and POKEY, with disks loading over a real
   `.rom` dumps (mapper inferred from size).
 - **Disk images** — `.atr` / `.xfd`, single and double density, served
   sector-by-sector through the authentic SIO serial protocol. Sector writes
-  work during the session. Picking a disk cold-boots the machine; picking
-  another while one is mounted **hot-swaps it** (multi-disk games).
+  work during the session.
+- **Reset prompt** — after you load a cartridge, disk or program from the
+  menu, the core asks **RESET ATARI?** on screen: **A** cold-boots into the
+  new file, **B** keeps the machine running (swap disks in a multi-disk
+  game, or insert a cartridge without a restart).
 - **Executables** — `.xex` / `.com` / `.exe` boot through a built-in
-  binary loader (no DOS disk required).
+  binary loader (no DOS disk required). Only the 2-sector loader comes over
+  SIO; the loader then reads the file straight from the core at roughly
+  40-50 KB/s (about 30x faster than 19,200-baud sectors), so a 40 KB game
+  is in memory in about a second.
 - **Console-style boot** — with a cartridge it goes straight into the game;
   with a disk it boots the disk; with nothing it drops into self-test
   (original OS) — BASIC never gets in the way of a game.
@@ -60,8 +66,8 @@ cycle-exact 6502C, ANTIC, GTIA and POKEY, with disks loading over a real
 | Pocket | Atari |
 |---|---|
 | D-pad | Joystick 1 |
-| A | Fire |
-| B | Return key |
+| A | Fire (answers "yes" to the reset prompt) |
+| B | Return key (answers "no" to the reset prompt) |
 | X | Space key |
 | Y | Option |
 | Start | Console Start |
@@ -99,6 +105,9 @@ SIM=nvc PAL=1 STEREO=1 sim/run_sim.sh 3  # NVC instead of GHDL (e.g. macOS,
                                          # `brew install nvc`), PAL + stereo
 SIM=nvc RAM=6 TEST=1 sim/run_sim.sh 2    # 1088K bank test (RAM=0..6)
 SIM=nvc STEREO=1 TEST=2 sim/run_sim.sh 2 # stereo POKEY detection test
+SIM=nvc TEST=3 sim/run_sim.sh 3          # fast XEX load test (builds a
+                                         # test .xex with make_test_xex.py)
+SIM=nvc TEST=4 sim/run_sim.sh 3          # reset prompt test
 ```
 
 The script splits paths on spaces, so run it from a path without spaces.
@@ -117,6 +126,10 @@ rtl/pocket/atari800_pocket.vhd  the machine: atari800core + BRAM memory
 rtl/pocket/sio_disk_server.vhd  RTL disk drive: answers D1: STATUS/READ/
                                 WRITE through the sio_handler serial engine
                                 from the PSRAM-resident disk image
+tools/xex_loader.py             6502 boot loader for .xex files (assembled
+                                into rtl/pocket/xex_loader_pkg.vhd); it
+                                reads the file through the wrapper's fast
+                                port at $07FD-$07FF instead of SIO
 rtl/common/, rtl/tang/          Atari chipset (Mark Watson / Atari800_MiSTer
                                 lineage, via the Tang Nano 20K port)
 sim/                            GHDL testbench: boots the real OS from a
@@ -144,7 +157,10 @@ drive. Everything interesting is plain VHDL and simulates in GHDL.
 - Single drive (D1:), no cassette
 - No on-screen keyboard yet — BASIC and text adventures are not really
   usable (B and X type Return and Space, that's all)
-- Disk loads run at the authentic 19,200 baud; a fast-load path is planned
+- `.atr` / `.xfd` disk loads run at the authentic 19,200 baud (only `.xex`
+  files use the fast path)
+- A `.xex` that loads data into $0700-$07FF overwrites the running loader
+  (the same page DOS 2 occupies, so files made for DOS avoid it)
 
 ## Credits
 

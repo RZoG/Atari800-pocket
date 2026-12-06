@@ -29,11 +29,23 @@
 --  * Virtual keyboard: Return / Space injected into the POKEY scan matrix
 --    from Pocket buttons (matrix protocol: index = NOT keyboard_scan,
 --    response(0) low = pressed).
+--  * Fast XEX loading: the boot loader the disk server hands out for a
+--    mounted .xex (tools/xex_loader.py) reads the file through three bytes
+--    at the end of its own block ($07FD status, $07FE data, $07FF command,
+--    see xex_loader_pkg) instead of 19,200-baud SIO sectors. The wrapper
+--    answers those reads from the disk image in PSRAM, one byte prefetched.
+--  * Reset prompt: after a cartridge or disk is loaded from the Pocket menu
+--    (load_ask from core_top), a "RESET ATARI?  A = YES  B = NO" box is
+--    drawn over the picture once the load stream has gone quiet; A asks
+--    core_top for a cold boot (reset_req), B keeps the machine running.
+--    A and B are kept from the Atari while the box is up.
 ---------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use work.default_roms_pkg.all;
+use work.xex_loader_pkg.all;
+use work.osd_text_pkg.all;
 
 entity atari800_pocket is
 generic (
@@ -44,7 +56,11 @@ generic (
     -- extra lines between start-of-field and the first active line in PAL:
     -- ANTIC raises vsync at line 255 of 262 (NTSC) but at line 275 of 312
     -- (PAL), so the picture starts 45 instead of 15 lines after SOF.
-    V_PIC_TOP_PAL_EXTRA : integer := 30
+    V_PIC_TOP_PAL_EXTRA : integer := 30;
+    -- reset prompt: the load stream must be quiet for 2**PROMPT_QUIET_BITS
+    -- clk_core cycles before the box appears (23 = ~0.29 s; the testbench
+    -- shortens it)
+    PROMPT_QUIET_BITS : integer := 23
 );
 port (
     clk_core : in std_logic;   -- 28.6875 MHz (16 x 1.79 MHz NTSC)
@@ -140,6 +156,12 @@ port (
 
     disk_act : out std_logic;
 
+    -- reset prompt (clk_core domain): load_ask rises when the user loads a
+    -- cartridge or disk from the menu while the Atari runs; reset_req is a
+    -- one-cycle request for a cold boot (answer A)
+    load_ask  : in  std_logic := '0';
+    reset_req : out std_logic;
+
     -- debug taps (for the simulation testbench; unconnected in synthesis)
     dbg_sof       : out std_logic;
     dbg_blank     : out std_logic;
@@ -153,7 +175,8 @@ port (
     dbg_mem_addr  : out std_logic_vector(24 downto 0);  -- latched address
     dbg_mem_write : out std_logic;
     dbg_mem_rdata : out std_logic_vector(31 downto 0);
-    dbg_mem_wdata : out std_logic_vector(7 downto 0)
+    dbg_mem_wdata : out std_logic_vector(7 downto 0);
+    dbg_prompt    : out std_logic                       -- reset prompt shown
 );
 end atari800_pocket;
 
@@ -240,7 +263,37 @@ architecture rtl of atari800_pocket is
     signal sio_swdata : std_logic_vector(15 downto 0);
     signal sio_sbe    : std_logic_vector(1 downto 0);
 
-    type owner_t is (OWN_NONE, OWN_CRT, OWN_DQ, OWN_CQ, OWN_SIO);
+    -- fast XEX loader port (client 4). Armed while a .xex is mounted and the
+    -- loader has not said DONE since the last Atari reset; START rewinds to
+    -- file byte 0, PAUSE/RESUME bracket the loader's INITAD calls.
+    signal fl_done    : std_logic := '0';
+    signal fl_active  : std_logic := '0';
+    signal fl_ptr     : unsigned(23 downto 0) := (others => '0');  -- next byte
+    signal fl_byte    : std_logic_vector(7 downto 0) := (others => '0');
+    signal fl_valid   : std_logic := '0';   -- fl_byte holds file byte fl_ptr
+    signal fl_req     : std_logic := '0';
+    signal fl_stale   : std_logic := '0';   -- drop the fetch in flight
+    signal fl_ack     : std_logic;
+    signal fl_eof     : std_logic;
+    signal fl_q       : std_logic_vector(31 downto 0) := (others => '0');
+    signal sel_fl, sel_fl_data : std_logic;
+    signal sio_file_size : std_logic_vector(23 downto 0);
+    signal sio_is_xex : std_logic;
+
+    type owner_t is (OWN_NONE, OWN_CRT, OWN_DQ, OWN_CQ, OWN_SIO, OWN_FL);
+
+    -- reset prompt
+    type prompt_t is (PR_IDLE, PR_WAIT, PR_SHOW);
+    signal pr_state   : prompt_t := PR_IDLE;
+    signal pr_quiet   : unsigned(PROMPT_QUIET_BITS-1 downto 0) := (others => '0');
+    signal pr_btn_ok  : std_logic := '0';   -- A and B released since the box came up
+    signal pr_hold    : std_logic := '0';   -- keep masking until A/B are let go
+    signal load_ask_d : std_logic := '0';
+    signal prompt_on  : std_logic;
+    signal btn_a, btn_b : std_logic;
+    signal joy1_eff   : std_logic_vector(4 downto 0);
+    signal key_return_eff : std_logic;
+    signal reset_req_i : std_logic := '0';
     signal owner : owner_t := OWN_NONE;
 
     -- bank select of the in-flight transaction
@@ -398,6 +451,51 @@ begin
         if rising_edge(clk_core) then
             sdram_complete <= '0';
 
+            -- fast XEX port: keep file byte fl_ptr ready in fl_byte (one
+            -- 16-bit PSRAM read through the arbiter; past the end of the
+            -- file the byte is 0 and nothing is fetched)
+            if fl_req = '1' then
+                if fl_ack = '1' then
+                    fl_req <= '0';
+                    if fl_stale = '0' then
+                        if fl_ptr(0) = '1' then
+                            fl_byte <= st_rdata(15 downto 8);
+                        else
+                            fl_byte <= st_rdata(7 downto 0);
+                        end if;
+                        fl_valid <= '1';
+                    end if;
+                    fl_stale <= '0';
+                end if;
+            elsif fl_active = '1' and fl_valid = '0' then
+                if fl_eof = '1' then
+                    fl_byte  <= (others => '0');
+                    fl_valid <= '1';
+                else
+                    fl_req <= '1';
+                end if;
+            end if;
+
+            -- fast XEX port commands: a byte written to XEX_FAST_CMD_ADDR
+            -- (the write still lands in RAM as well)
+            if mreq_pending = '1' and mreq_write = '1' and mreq_stage = "000" and
+               unsigned(mreq_addr) = to_unsigned(XEX_FAST_CMD_ADDR, 25) and
+               sio_is_xex = '1' and fl_done = '0' then
+                if unsigned(mreq_wdata(7 downto 0)) = to_unsigned(XEX_FAST_START, 8) then
+                    fl_active <= '1';
+                    fl_ptr    <= (others => '0');
+                    fl_valid  <= '0';
+                    fl_stale  <= fl_req and not fl_ack;
+                elsif unsigned(mreq_wdata(7 downto 0)) = to_unsigned(XEX_FAST_RESUME, 8) then
+                    fl_active <= '1';
+                elsif unsigned(mreq_wdata(7 downto 0)) = to_unsigned(XEX_FAST_PAUSE, 8) then
+                    fl_active <= '0';
+                elsif unsigned(mreq_wdata(7 downto 0)) = to_unsigned(XEX_FAST_DONE, 8) then
+                    fl_active <= '0';
+                    fl_done   <= '1';
+                end if;
+            end if;
+
             -- latch a request pulse that lands while a transaction is in
             -- flight (the decoder pulses for exactly one cycle; tang_top
             -- learned the hard way that dropping it deadlocks the 6502)
@@ -487,6 +585,23 @@ begin
                     sdram_complete <= '1';
                     mreq_pending   <= '0';
                 end if;
+            elsif mreq_stage = "100" and sel_fl = '1' then
+                -- fast XEX port read, at the BRAM path's delivery point:
+                -- status answers at once, data waits for the prefetch
+                if sel_fl_data = '0' then
+                    fl_q <= (fl_eof & "1000000") & (fl_eof & "1000000") &
+                            (fl_eof & "1000000") & (fl_eof & "1000000");
+                    sdram_complete <= '1';
+                    mreq_pending   <= '0';
+                    mreq_stage     <= "101";
+                elsif fl_valid = '1' then
+                    fl_q <= fl_byte & fl_byte & fl_byte & fl_byte;
+                    fl_valid <= '0';
+                    fl_ptr   <= fl_ptr + 1;
+                    sdram_complete <= '1';
+                    mreq_pending   <= '0';
+                    mreq_stage     <= "101";
+                end if;
             else
                 mreq_stage <= mreq_stage + 1;
                 -- deliver at ~6 cycles to match the SDRAM controller timing
@@ -496,8 +611,23 @@ begin
                     mreq_pending   <= '0';
                 end if;
             end if;
+
+            -- an Atari reset ends any load; the port re-arms for the next boot
+            if reset_n = '0' then
+                fl_active <= '0';
+                fl_done   <= '0';
+                fl_valid  <= '0';
+                fl_stale  <= fl_req and not fl_ack;
+            end if;
         end if;
     end process;
+
+    fl_eof <= '1' when fl_ptr >= unsigned(sio_file_size) else '0';
+    sel_fl <= '1' when fl_active = '1' and mreq_write = '0' and
+                       (unsigned(mreq_addr) = to_unsigned(XEX_FAST_STAT_ADDR, 25) or
+                        unsigned(mreq_addr) = to_unsigned(XEX_FAST_DATA_ADDR, 25)) else '0';
+    sel_fl_data <= '1' when sel_fl = '1' and
+                            unsigned(mreq_addr) = to_unsigned(XEX_FAST_DATA_ADDR, 25) else '0';
 
     sel_ram   <= '1' when unsigned(mreq_addr) < to_unsigned(131072, 25) else '0';
     sel_basic <= '1' when mreq_addr(24 downto 13) = "000011111000" else '0';           -- 0x1F0000
@@ -528,7 +658,8 @@ begin
     end process;
 
     -- read mux (registered lane data, valid at mreq_stage=01)
-    mem_word <= ram_q   when sel_ram   = '1' else
+    mem_word <= fl_q    when sel_fl    = '1' else
+                ram_q   when sel_ram   = '1' else
                 basic_q when sel_basic = '1' else
                 os_q    when sel_os    = '1' else
                 cart_q  when sel_cart  = '1' else
@@ -737,6 +868,13 @@ begin
                     st_wdata <= sio_swdata;
                     st_be    <= sio_sbe;
                     owner    <= OWN_SIO;
+                elsif fl_req = '1' then
+                    st_req   <= '1';
+                    st_we    <= '0';
+                    st_addr  <= std_logic_vector(fl_ptr(22 downto 1));  -- disk image at word 0
+                    st_wdata <= (others => '0');
+                    st_be    <= "11";
+                    owner    <= OWN_FL;
                 end if;
             when others =>
                 if st_ack = '1' then
@@ -754,6 +892,7 @@ begin
 
     crt_ack <= st_ack when owner = OWN_CRT else '0';
     sio_ack <= st_ack when owner = OWN_SIO else '0';
+    fl_ack  <= st_ack when owner = OWN_FL  else '0';
 
     ------------------------------------------------------------------------
     -- Video: capture ring (clk_core) -> genlocked 456x262 readout (clk_vid)
@@ -767,11 +906,76 @@ begin
     dbg_mem_rdata <= sdram_do;
     dbg_mem_wdata <= mreq_wdata(7 downto 0);
 
+    ------------------------------------------------------------------------
+    -- Reset prompt after a menu load (see header). The box waits until the
+    -- load stream has been quiet for a while, so it appears once the file
+    -- is in, and a button that is still down from the menu does not count:
+    -- A and B must both be released before an answer is taken.
+    ------------------------------------------------------------------------
+    btn_a <= not joy1_n(4);   -- A = fire
+    btn_b <= key_return;      -- B = Return
+
+    prompt : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            load_ask_d  <= load_ask;
+            reset_req_i <= '0';
+            if disk_ld_en = '1' or cart_ld_en = '1' then
+                pr_quiet <= (others => '1');
+            elsif pr_quiet /= 0 then
+                pr_quiet <= pr_quiet - 1;
+            end if;
+
+            if (btn_a or btn_b) = '0' then
+                pr_hold <= '0';
+            end if;
+
+            if reset_n = '0' then
+                pr_state <= PR_IDLE;              -- any reset ends the question
+            elsif load_ask = '1' and load_ask_d = '0' then
+                pr_state <= PR_WAIT;
+                pr_quiet <= (others => '1');
+            else
+                case pr_state is
+                when PR_WAIT =>
+                    if pr_quiet = 0 then
+                        pr_state  <= PR_SHOW;
+                        pr_btn_ok <= '0';
+                    end if;
+                when PR_SHOW =>
+                    if disk_ld_en = '1' or cart_ld_en = '1' then
+                        pr_state <= PR_WAIT;      -- still loading after all
+                    elsif pr_btn_ok = '0' then
+                        if (btn_a or btn_b) = '0' then
+                            pr_btn_ok <= '1';
+                        end if;
+                    elsif btn_a = '1' then
+                        reset_req_i <= '1';
+                        pr_hold  <= '1';
+                        pr_state <= PR_IDLE;
+                    elsif btn_b = '1' then
+                        pr_hold  <= '1';
+                        pr_state <= PR_IDLE;
+                    end if;
+                when others =>
+                    null;
+                end case;
+            end if;
+        end if;
+    end process;
+    prompt_on  <= '1' when pr_state = PR_SHOW else '0';
+    reset_req  <= reset_req_i;
+    dbg_prompt <= prompt_on;
+
+    -- A and B belong to the prompt while it is up (and until released)
+    joy1_eff       <= (joy1_n(4) or prompt_on or pr_hold) & joy1_n(3 downto 0);
+    key_return_eff <= key_return and not (prompt_on or pr_hold);
+
     -- activity flags: hold each block on screen long enough to be seen
     act : process(clk_core)
     begin
         if rising_edge(clk_core) then
-            if disk_act_i = '1' then
+            if disk_act_i = '1' or fl_active = '1' then   -- SIO or fast XEX load
                 d_stretch <= (others => '1');
             elsif d_stretch /= 0 then
                 d_stretch <= d_stretch - 1;
@@ -796,6 +1000,11 @@ begin
         variable d_box, s_box : boolean;
         variable dbx, sbx : unsigned(8 downto 0);
         variable pix : std_logic_vector(7 downto 0);
+        -- reset prompt box: cols 88..263, rows 100..139 (centred in the
+        -- 352x240 capture), 2-pixel white frame, text lines at rows 108 and
+        -- 124, 160 pixels wide from col 96
+        variable tx : unsigned(8 downto 0);
+        variable ty : unsigned(7 downto 0);
     begin
         if rising_edge(clk_core) then
             de_d  <= de_in;
@@ -838,6 +1047,28 @@ begin
                         if in_gy and sbx >= 1 and sbx <= 5 then
                             if glyph_S(grow)(to_integer(sbx) - 1) = '1' then
                                 pix := x"00";
+                            end if;
+                        end if;
+                    end if;
+                    if prompt_on = '1' and wrow >= 100 and wrow <= 139 and
+                       wcol >= 88 and wcol <= 263 then
+                        if wrow <= 101 or wrow >= 138 or wcol <= 89 or wcol >= 262 then
+                            pix := x"0F";                          -- frame
+                        else
+                            pix := x"82";                          -- dark blue
+                            tx := wcol - 96;
+                            if wcol >= 96 and wcol <= 255 then
+                                if wrow >= 108 and wrow <= 115 then
+                                    ty := wrow - 108;
+                                    if OSD_TEXT(to_integer(ty))(to_integer(tx)) = '1' then
+                                        pix := x"0F";
+                                    end if;
+                                elsif wrow >= 124 and wrow <= 131 then
+                                    ty := wrow - 116;              -- rows 8..15
+                                    if OSD_TEXT(to_integer(ty))(to_integer(tx)) = '1' then
+                                        pix := x"0F";
+                                    end if;
+                                end if;
                             end if;
                         end if;
                     end if;
@@ -956,11 +1187,11 @@ begin
     ------------------------------------------------------------------------
     -- Virtual keyboard (POKEY matrix: index = NOT scan, response(0) low = hit)
     ------------------------------------------------------------------------
-    vkeys_gen : process(key_return, key_space)
+    vkeys_gen : process(key_return_eff, key_space)
         variable v : std_logic_vector(63 downto 0);
     begin
         v := (others => '0');
-        v(12) := key_return;   -- Atari matrix bit 12 = Return
+        v(12) := key_return_eff;   -- Atari matrix bit 12 = Return
         v(33) := key_space;    -- Atari matrix bit 33 = Space
         vkeys <= v;
     end process;
@@ -1054,8 +1285,10 @@ begin
         dbg_cmd_bytes => dbg_sio_cmd_bytes,
         dbg_tx_pulse  => dbg_sio_tx_pulse,
         dbg_tx_data   => dbg_sio_tx_data,
-        dbg_mounted   => sio_mounted_i
+        dbg_mounted   => sio_mounted_i,
+        file_size_o   => sio_file_size
     );
+    sio_is_xex <= sio_mounted_i(1);
     dbg_sio_mounted <= sio_mounted_i;
     disk_mounted <= sio_mounted_i(3);
     disk_act <= disk_act_i;
@@ -1099,7 +1332,7 @@ begin
         AUDIO_L => audio_l,
         AUDIO_R => audio_r,
 
-        JOY1_n => joy1_n,
+        JOY1_n => joy1_eff,
         JOY2_n => joy2_n,
         JOY3_n => "11111",
         JOY4_n => "11111",

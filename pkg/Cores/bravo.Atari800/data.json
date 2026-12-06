@@ -34,7 +34,7 @@
         "name": "Cartridge",
         "id": 2,
         "required": false,
-        "parameters": "0x109",
+        "parameters": "0x9",
         "extensions": [
           "car",
           "rom",

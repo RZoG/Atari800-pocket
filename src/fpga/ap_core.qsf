@@ -802,6 +802,7 @@ set_global_assignment -name VHDL_FILE ../../rtl/tang/bram.vhd
 set_global_assignment -name VHDL_FILE ../../rtl/common/sioemu/sio_handler.vhdl
 set_global_assignment -name VHDL_FILE ../../rtl/tang/fifo_receive.vhd
 set_global_assignment -name VHDL_FILE ../../rtl/pocket/xex_loader_pkg.vhd
+set_global_assignment -name VHDL_FILE ../../rtl/pocket/osd_text_pkg.vhd
 set_global_assignment -name VHDL_FILE ../../rtl/pocket/sio_disk_server.vhd
 set_global_assignment -name SYSTEMVERILOG_FILE core/psram.sv
 
