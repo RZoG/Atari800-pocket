@@ -24,6 +24,14 @@
 --    first writes AUDC1 = $1F (volume-only, vol 15) to $D211, which is the
 --    second POKEY when stereo is on and a mirror of the first one when off.
 --    The audio check expects R /= L (stereo) or R = L, both loud (mono).
+-- 5. Test programs (TEST_PROG generic; the reset entry jumps there before
+--    the colour loop, results land in $0600-$0613 and are checked at the end):
+--    1 = extended RAM: writes a distinct value to both ends of every bank of
+--        the RAM_SIZE mode through PORTB, reads them all back, checks that
+--        main memory at $4000 survived. Banks above 128 KB go through the
+--        xr_* port into a behavioral PSRAM with XRAM_LAT cycles of latency.
+--    2 = stereo POKEY detection, three common ways: SKCTL init + RANDOM,
+--        timer IRQ status (IRQST) and a real CPU IRQ from the $D21x timer.
 ---------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -38,7 +46,11 @@ generic (
     DISK_FILE : string := "";      -- ATR/XEX image streamed into the disk
                                    -- slot + behavioral PSRAM before boot
     PAL_MODE : integer := 0;       -- 1: PAL machine (312 lines)
-    STEREO_MODE : integer := 0     -- 1: second POKEY at $D210
+    STEREO_MODE : integer := 0;    -- 1: second POKEY at $D210
+    RAM_SIZE : integer := 1;       -- RAM_SELECT code (1 = 128K ... 6 = 1088K)
+    TEST_PROG : integer := 0;      -- 0 colour loop, 1 RAM banks, 2 stereo detect
+    XRAM_LAT : integer := 8        -- extended-RAM PSRAM latency, clk_core cycles
+                                   -- (core_top glue + psram.sv at 28.6875 MHz)
 );
 end atari800_pocket_tb;
 
@@ -97,6 +109,13 @@ architecture sim of atari800_pocket_tb is
     signal done : boolean := false;
 
     signal pal_in, stereo_in : std_logic;
+    signal ram_size_in : std_logic_vector(2 downto 0);
+    -- extended RAM port + behavioral second PSRAM
+    signal xr_req, xr_we, xr_ack : std_logic := '0';
+    signal xr_addr  : std_logic_vector(21 downto 0);
+    signal xr_wdata, xr_rdata : std_logic_vector(15 downto 0) := (others => '0');
+    signal xr_be    : std_logic_vector(1 downto 0);
+    signal xr_count : integer := 0;
     -- capture side: Atari line (after SOF) of the first active pixel
     signal cap_first_line : integer := -1;
     -- expected output frame length in clk_vid cycles
@@ -106,9 +125,173 @@ architecture sim of atari800_pocket_tb is
     end function;
     constant VS_PERIOD : integer := 456 * lines_per_field;
 
+    type byte_arr is array (natural range <>) of std_logic_vector(7 downto 0);
+
+    -- IRQ/NMI handler at $C010: ack both POKEYs' IRQEN, count in $0620
+    constant IRQ_HANDLER : byte_arr := (
+        x"48",                  -- PHA
+        x"A9", x"00",           -- LDA #$00
+        x"8D", x"0E", x"D2",    -- STA $D20E   IRQEN1 = 0
+        x"8D", x"1E", x"D2",    -- STA $D21E   IRQEN2 = 0
+        x"EE", x"20", x"06",    -- INC $0620
+        x"68",                  -- PLA
+        x"40");                 -- RTI
+
+    -- TEST_PROG 1 at $C100: extended RAM banks. Bank count at $C1FF, PORTB
+    -- value per bank at $C200,X (bit 0 = 1 keeps the OS ROM in).
+    constant RAMTEST_PRG : byte_arr := (
+        x"A9", x"30", x"8D", x"03", x"D3",  -- C100 LDA #$30 / STA PBCTL (DDR)
+        x"A9", x"FF", x"8D", x"01", x"D3",  -- C105 LDA #$FF / STA DDRB (outputs)
+        x"A9", x"34", x"8D", x"03", x"D3",  -- C10A LDA #$34 / STA PBCTL (data)
+        x"A9", x"FF", x"8D", x"01", x"D3",  -- C10F LDA #$FF / STA PORTB (no bank)
+        x"A9", x"5A", x"8D", x"00", x"40",  -- C114 LDA #$5A / STA $4000 (main RAM)
+        x"A2", x"00",                       -- C119 LDX #0
+        x"BD", x"00", x"C2",                -- C11B wr: LDA $C200,X
+        x"8D", x"01", x"D3",                -- C11E     STA PORTB
+        x"8A",                              -- C121     TXA
+        x"8D", x"00", x"40",                -- C122     STA $4000
+        x"49", x"FF",                       -- C125     EOR #$FF
+        x"8D", x"FF", x"7F",                -- C127     STA $7FFF
+        x"E8",                              -- C12A     INX
+        x"EC", x"FF", x"C1",                -- C12B     CPX $C1FF
+        x"D0", x"EB",                       -- C12E     BNE wr
+        x"A2", x"00",                       -- C130 LDX #0
+        x"BD", x"00", x"C2",                -- C132 rd: LDA $C200,X
+        x"8D", x"01", x"D3",                -- C135     STA PORTB
+        x"8A",                              -- C138     TXA
+        x"CD", x"00", x"40",                -- C139     CMP $4000
+        x"D0", x"21",                       -- C13C     BNE fail
+        x"49", x"FF",                       -- C13E     EOR #$FF
+        x"CD", x"FF", x"7F",                -- C140     CMP $7FFF
+        x"D0", x"1A",                       -- C143     BNE fail
+        x"E8",                              -- C145     INX
+        x"EC", x"FF", x"C1",                -- C146     CPX $C1FF
+        x"D0", x"E7",                       -- C149     BNE rd
+        x"A9", x"FF", x"8D", x"01", x"D3",  -- C14B LDA #$FF / STA PORTB
+        x"AD", x"00", x"40",                -- C150 LDA $4000
+        x"C9", x"5A",                       -- C153 CMP #$5A
+        x"D0", x"08",                       -- C155 BNE fail
+        x"A9", x"AA", x"8D", x"00", x"06",  -- C157 LDA #$AA / STA $0600 (pass)
+        x"4C", x"00", x"C0",                -- C15C JMP $C000
+        x"8E", x"01", x"06",                -- C15F fail: STX $0601
+        x"A9", x"55", x"8D", x"00", x"06",  -- C162 LDA #$55 / STA $0600
+        x"4C", x"00", x"C0");               -- C167 JMP $C000
+
+    -- TEST_PROG 2 at $C300: stereo detection; $0610/$0611/$0612 = 1 when
+    -- the method saw a second POKEY, $0613 = SKSTAT read at $D21F
+    constant STTEST_PRG : byte_arr := (
+        x"A9", x"03", x"8D", x"0F", x"D2",  -- C300 SKCTL1 = 3
+        x"A9", x"00", x"8D", x"1F", x"D2",  -- C305 SKCTL2 = 0 (mono: SKCTL1!)
+        x"A2", x"0A",                       -- C30A LDX #10
+        x"CA", x"D0", x"FD",                -- C30C DEX / BNE: in init mode the
+                                            --      17-bit poly fills with 1s over
+                                            --      ~9 cycles before RANDOM sticks
+        -- A: does RANDOM of the first POKEY still run?
+        x"AD", x"0A", x"D2",                -- C30F LDA RANDOM1
+        x"A2", x"08",                       -- C312 LDX #8
+        x"CD", x"0A", x"D2",                -- C314 CMP RANDOM1
+        x"D0", x"07",                       -- C317 BNE stA
+        x"CA",                              -- C319 DEX
+        x"D0", x"F8",                       -- C31A BNE C314
+        x"A9", x"00",                       -- C31C LDA #0 (mono)
+        x"F0", x"02",                       -- C31E BEQ C322
+        x"A9", x"01",                       -- C320 stA: LDA #1
+        x"8D", x"10", x"06",                -- C322 STA $0610
+        x"A9", x"03",                       -- C325 LDA #3
+        x"8D", x"1F", x"D2",                -- C327 SKCTL2 = 3
+        x"8D", x"0F", x"D2",                -- C32A SKCTL1 = 3
+        -- B: timer 1 on $D21x, is IRQST of the first POKEY untouched?
+        x"A9", x"00",                       -- C32D LDA #0
+        x"8D", x"0E", x"D2",                -- C32F IRQEN1 = 0
+        x"8D", x"1E", x"D2",                -- C332 IRQEN2 = 0
+        x"8D", x"18", x"D2",                -- C335 AUDCTL2 = 0 (64 kHz)
+        x"A9", x"01",                       -- C338 LDA #1
+        x"8D", x"10", x"D2",                -- C33A AUDF1(2) = 1
+        x"8D", x"1E", x"D2",                -- C33D IRQEN2 = timer 1
+        x"8D", x"19", x"D2",                -- C340 STIMER2
+        x"A2", x"32",                       -- C343 LDX #50
+        x"CA", x"D0", x"FD",                -- C345 DEX / BNE (250 cycles)
+        x"AD", x"0E", x"D2",                -- C348 LDA IRQST1
+        x"29", x"01",                       -- C34B AND #1 (0 = timer hit POKEY1)
+        x"8D", x"11", x"06",                -- C34D STA $0611
+        x"A9", x"00",                       -- C350 LDA #0
+        x"8D", x"1E", x"D2",                -- C352 IRQEN2 = 0
+        x"8D", x"0E", x"D2",                -- C355 IRQEN1 = 0
+        -- C: a CPU IRQ from the $D21x timer while IRQEN1 = 0
+        x"8D", x"20", x"06",                -- C358 IRQ count $0620 = 0
+        x"A9", x"01",                       -- C35B LDA #1
+        x"8D", x"1E", x"D2",                -- C35D IRQEN2 = timer 1
+        x"A9", x"00",                       -- C360 LDA #0
+        x"8D", x"0E", x"D2",                -- C362 IRQEN1 = 0 (mono: undoes it)
+        x"8D", x"19", x"D2",                -- C365 STIMER2
+        x"58",                              -- C368 CLI
+        x"A2", x"32",                       -- C369 LDX #50
+        x"CA", x"D0", x"FD",                -- C36B DEX / BNE
+        x"78",                              -- C36E SEI
+        x"AD", x"20", x"06",                -- C36F LDA $0620
+        x"F0", x"02",                       -- C372 BEQ C376
+        x"A9", x"01",                       -- C374 LDA #1
+        x"8D", x"12", x"06",                -- C376 STA $0612
+        x"AD", x"1F", x"D2",                -- C379 LDA SKSTAT2
+        x"8D", x"13", x"06",                -- C37C STA $0613
+        x"A9", x"AA", x"8D", x"00", x"06",  -- C37F done marker
+        x"4C", x"00", x"C0");               -- C384 JMP $C000
+
+    -- banks of the RAM_SELECT mode (above the base 64K) and the PORTB value
+    -- that selects bank b for CPU access (bit 4 = 0, OS ROM on, self-test off)
+    function bank_count return integer is
+    begin
+        case RAM_SIZE is
+            when 1      => return 4;
+            when 2 | 3  => return 16;
+            when 4 | 5  => return 32;
+            when 6      => return 64;
+            when others => return 0;
+        end case;
+    end function;
+
+    function portb_for(b : integer) return std_logic_vector is
+        variable lo2, lo3, hi : unsigned(7 downto 0);
+        variable v : unsigned(7 downto 0);
+    begin
+        lo2 := shift_left(to_unsigned(b mod 4, 8), 2);      -- -> bits 3:2
+        lo3 := shift_left(to_unsigned(b mod 8, 8), 1);      -- -> bits 3:1
+        case RAM_SIZE is
+            when 1 => v := x"E3" or lo2;                                     -- 130XE
+            when 2 => v := x"23" or shift_left(to_unsigned(b / 4, 8), 6) or lo2; -- Compy
+            when 3 => v := x"83" or shift_left(to_unsigned(b / 4, 8), 5) or lo2; -- Rambo
+            when 4 => v := x"21" or shift_left(to_unsigned(b / 8, 8), 6) or lo3; -- Compy
+            when 5 => v := x"81" or shift_left(to_unsigned(b / 8, 8), 5) or lo3; -- Rambo
+            when 6 => v := x"01" or shift_left(to_unsigned(b / 8, 8), 5) or lo3; -- 1088K
+            when others => v := x"FF";
+        end case;
+        return std_logic_vector(v);
+    end function;
+
+    -- high byte of the reset entry's jump: colour loop or a test program
+    function entry_hi return std_logic_vector is
+    begin
+        case TEST_PROG is
+            when 1      => return x"C1";
+            when 2      => return x"C3";
+            when others => return x"C0";
+        end case;
+    end function;
+
     -- synthetic OS ROM byte generator
     function os_byte(i : integer) return std_logic_vector is
     begin
+        if i >= 16 and i < 16 + IRQ_HANDLER'length then
+            return IRQ_HANDLER(i - 16);
+        elsif i >= 16#100# and i < 16#100# + RAMTEST_PRG'length then
+            return RAMTEST_PRG(i - 16#100#);
+        elsif i = 16#1FF# then
+            return std_logic_vector(to_unsigned(bank_count, 8));
+        elsif i >= 16#200# and i < 16#200# + bank_count then
+            return portb_for(i - 16#200#);
+        elsif i >= 16#300# and i < 16#300# + STTEST_PRG'length then
+            return STTEST_PRG(i - 16#300#);
+        end if;
         case i is
             -- program at $C000 (OS offset 0)
             when 0      => return x"A2";  -- LDX #$00
@@ -120,17 +303,17 @@ architecture sim of atari800_pocket_tb is
             when 6      => return x"4C";  -- JMP $C002
             when 7      => return x"02";
             when 8      => return x"C0";
-            -- RTI stub at $C010 for NMI/IRQ
-            when 16     => return x"40";
+            -- (IRQ/NMI handler at $C010, see IRQ_HANDLER)
             -- reset entry at $C020: AUDC1 = $1F on $D211, then the loop
+            -- (or the TEST_PROG program at $C100 / $C300)
             when 32     => return x"A9";  -- LDA #$1F
             when 33     => return x"1F";
             when 34     => return x"8D";  -- STA $D211
             when 35     => return x"11";
             when 36     => return x"D2";
-            when 37     => return x"4C";  -- JMP $C000
+            when 37     => return x"4C";  -- JMP $C000 / $C100 / $C300
             when 38     => return x"00";
-            when 39     => return x"C0";
+            when 39     => return entry_hi;
             -- vectors
             when 16378  => return x"10";  -- $FFFA NMI lo
             when 16379  => return x"C0";  -- $FFFB NMI hi
@@ -145,6 +328,7 @@ architecture sim of atari800_pocket_tb is
 begin
     pal_in    <= '1' when PAL_MODE = 1 else '0';
     stereo_in <= '1' when STEREO_MODE = 1 else '0';
+    ram_size_in <= std_logic_vector(to_unsigned(RAM_SIZE, 3));
 
     coreclk : process
     begin
@@ -208,6 +392,7 @@ begin
         h_pos         => x"08",
         stereo        => stereo_in,
         pal           => pal_in,
+        ram_size      => ram_size_in,
         disk_size     => disk_size,
         disk_size_tog => disk_size_tog,
         st_req        => st_req,
@@ -217,6 +402,13 @@ begin
         st_be         => st_be,
         st_rdata      => st_rdata,
         st_ack        => st_ack,
+        xr_req        => xr_req,
+        xr_we         => xr_we,
+        xr_addr       => xr_addr,
+        xr_wdata      => xr_wdata,
+        xr_be         => xr_be,
+        xr_rdata      => xr_rdata,
+        xr_ack        => xr_ack,
         disk_act      => disk_act,
 
         dbg_sio_cmd_ready => dbg_sio_cmd_ready,
@@ -257,6 +449,91 @@ begin
         end loop;
         file_close(tf);
         report "=== memtrace done (" & integer'image(n) & " transactions) ===";
+        wait;
+    end process;
+
+    -- behavioral second PSRAM (extended RAM): word-addressed up to the
+    -- 1088K mode's top (0x87FFF), XRAM_LAT cycles from request to ack, byte
+    -- enables honoured. Powers up to $A5A5 so a bank that was never written
+    -- cannot pass the read-back by accident.
+    xstorage : process(clk_core)
+        type xmem_t is array (0 to 16#87FFF#) of std_logic_vector(15 downto 0);
+        variable mem : xmem_t := (others => x"A5A5");
+        variable lat : integer := 0;
+        variable w : std_logic_vector(15 downto 0);
+        variable a : integer;
+    begin
+        if rising_edge(clk_core) then
+            xr_ack <= '0';
+            if xr_req = '1' and xr_ack = '0' then
+                if lat < XRAM_LAT - 1 then
+                    lat := lat + 1;
+                else
+                    lat := 0;
+                    a := to_integer(unsigned(xr_addr));
+                    assert a >= 16#10000# and a <= 16#87FFF#
+                        report "CHECK FAILED: extended RAM word address out of range: " & hex(xr_addr)
+                        severity error;
+                    if a > 16#87FFF# then a := 0; end if;
+                    if xr_we = '1' then
+                        w := mem(a);
+                        if xr_be(0) = '1' then w(7 downto 0)  := xr_wdata(7 downto 0);  end if;
+                        if xr_be(1) = '1' then w(15 downto 8) := xr_wdata(15 downto 8); end if;
+                        mem(a) := w;
+                    else
+                        xr_rdata <= mem(a);
+                    end if;
+                    xr_ack <= '1';
+                    xr_count <= xr_count + 1;
+                end if;
+            end if;
+        end if;
+    end process;
+
+    -- test-program results: bytes written to $0600-$061F
+    resmon : process
+        variable res : byte_arr(0 to 31) := (others => x"FF");
+        variable idx : integer;
+        variable expect : std_logic_vector(7 downto 0);
+    begin
+        wait until reset_n = '1';
+        loop
+            wait until rising_edge(clk_core) or done;
+            exit when done;
+            if dbg_mem_done = '1' and dbg_mem_write = '1' and
+               dbg_mem_addr(24 downto 5) = x"00030" then
+                idx := to_integer(unsigned(dbg_mem_addr(4 downto 0)));
+                res(idx) := dbg_mem_wdata;
+            end if;
+        end loop;
+        if TEST_PROG = 1 then
+            report "RAM TEST (RAM_SIZE=" & integer'image(RAM_SIZE) & ", " &
+                   integer'image(bank_count) & " banks): result $" & hex(res(0)) &
+                   ", extended-RAM PSRAM accesses = " & integer'image(xr_count);
+            assert res(0) = x"AA"
+                report "CHECK FAILED: RAM bank test, result $" & hex(res(0)) &
+                       ", failing bank index $" & hex(res(1))
+                severity error;
+            if RAM_SIZE >= 2 then
+                assert xr_count > 0
+                    report "CHECK FAILED: no access reached the extended-RAM PSRAM"
+                    severity error;
+            else
+                assert xr_count = 0
+                    report "CHECK FAILED: 64K/128K mode touched the extended-RAM PSRAM"
+                    severity error;
+            end if;
+        elsif TEST_PROG = 2 then
+            if STEREO_MODE = 1 then expect := x"01"; else expect := x"00"; end if;
+            report "STEREO DETECT (STEREO=" & integer'image(STEREO_MODE) & "): " &
+                   "RANDOM/SKCTL=" & hex(res(16)) & " IRQST=" & hex(res(17)) &
+                   " CPU-IRQ=" & hex(res(18)) &
+                   " SKSTAT@D21F=$" & hex(res(19)) & ", done=$" & hex(res(0));
+            assert res(0) = x"AA" report "CHECK FAILED: detection program did not finish" severity error;
+            assert res(16) = expect report "CHECK FAILED: RANDOM/SKCTL method" severity error;
+            assert res(17) = expect report "CHECK FAILED: IRQST method" severity error;
+            assert res(18) = expect report "CHECK FAILED: CPU IRQ method" severity error;
+        end if;
         wait;
     end process;
 

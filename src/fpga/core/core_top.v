@@ -265,18 +265,8 @@ assign port_tran_sd = 1'bz;
 assign port_tran_sd_dir = 1'b0;     // SD is input and not used
 
 // tie off the rest of the pins we are not using
-// (cram0 is driven by the PSRAM controller below)
-assign cram1_a = 'h0;
-assign cram1_dq = {16{1'bZ}};
-assign cram1_clk = 0;
-assign cram1_adv_n = 1;
-assign cram1_cre = 0;
-assign cram1_ce0_n = 1;
-assign cram1_ce1_n = 1;
-assign cram1_oe_n = 1;
-assign cram1_we_n = 1;
-assign cram1_ub_n = 1;
-assign cram1_lb_n = 1;
+// (cram0 = disk/cartridge storage, cram1 = extended RAM: both are driven by
+// the PSRAM controllers below)
 
 assign dram_a = 'h0;
 assign dram_ba = 'h0;
@@ -324,6 +314,9 @@ end
                                         // 12 = centered (hardware-tuned on the Pocket)
     reg             stereo_en = 0;      // 1 = second POKEY at $D210 (right channel)
     reg             pal_en = 0;         // 1 = PAL machine (312 lines, 50 Hz)
+    reg  [2:0]      ram_size_en = 3'd1; // RAM_SELECT: 0 64K, 1 128K (130XE),
+                                        // 2/3 320K Compy/Rambo, 4/5 576K
+                                        // Compy/Rambo, 6 1088K
     reg  [3:0]      cart_detach_stretch = 0;
     reg  [3:0]      disk_detach_stretch = 0;
     wire            cart_detach_74 = (cart_detach_stretch != 0);
@@ -360,6 +353,9 @@ always @(posedge clk_74a) begin
         end
         32'h00000068: begin
             pal_en <= bridge_wr_data[0];        // "PAL (50 Hz)" check
+        end
+        32'h0000006C: begin
+            ram_size_en <= bridge_wr_data[2:0]; // "Memory size" list
         end
         endcase
     end
@@ -857,6 +853,92 @@ psram #(
 );
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// PSRAM (cram1): extended RAM banks above 128 KB (320K / 576K / 1088K modes).
+// Single client: the wrapper's memory server, at most one access per Atari
+// bus cycle, so no arbitration. Same glue as the disk PSRAM above.
+////////////////////////////////////////////////////////////////////////////////////////
+
+    wire        xr_req, xr_we;
+    wire [21:0] xr_addr;
+    wire [15:0] xr_wdata;
+    wire [1:0]  xr_be;
+    reg  [15:0] xr_rdata;
+    reg         xr_ack;
+
+    wire        xps_busy, xps_read_avail;
+    wire [15:0] xps_data_out;
+    reg         xps_write_en, xps_read_en;
+
+    reg  [1:0]  xps_st = 0;  // 0 idle, 1 wait-write, 2 wait-read
+
+always @(posedge clk_core) begin
+    xps_write_en <= 0;
+    xps_read_en  <= 0;
+    xr_ack       <= 0;
+
+    case(xps_st)
+    2'd0: begin
+        if(xr_req && !xps_busy && !xr_ack) begin
+            if(xr_we) begin
+                xps_write_en <= 1;
+                xps_st <= 2'd1;
+            end else begin
+                xps_read_en <= 1;
+                xps_st <= 2'd2;
+            end
+        end
+    end
+    2'd1: begin
+        if(!xps_busy && !xps_write_en) begin
+            xr_ack <= 1;
+            xps_st <= 2'd0;
+        end
+    end
+    2'd2: begin
+        if(xps_read_avail) begin
+            xr_rdata <= xps_data_out;
+            xr_ack   <= 1;
+            xps_st   <= 2'd0;
+        end
+    end
+    default: xps_st <= 2'd0;
+    endcase
+end
+
+psram #(
+    .CLOCK_SPEED    ( 28.6875 )
+) xram_psram (
+    .clk            ( clk_core ),
+
+    .bank_sel       ( 1'b0 ),
+    .addr           ( xr_addr ),
+
+    .write_en       ( xps_write_en ),
+    .data_in        ( xr_wdata ),
+    .write_high_byte( xr_be[1] ),
+    .write_low_byte ( xr_be[0] ),
+
+    .read_en        ( xps_read_en ),
+    .read_avail     ( xps_read_avail ),
+    .data_out       ( xps_data_out ),
+
+    .busy           ( xps_busy ),
+
+    .cram_a         ( cram1_a ),
+    .cram_dq        ( cram1_dq ),
+    .cram_wait      ( cram1_wait ),
+    .cram_clk       ( cram1_clk ),
+    .cram_adv_n     ( cram1_adv_n ),
+    .cram_cre       ( cram1_cre ),
+    .cram_ce0_n     ( cram1_ce0_n ),
+    .cram_ce1_n     ( cram1_ce1_n ),
+    .cram_oe_n      ( cram1_oe_n ),
+    .cram_we_n      ( cram1_we_n ),
+    .cram_ub_n      ( cram1_ub_n ),
+    .cram_lb_n      ( cram1_lb_n )
+);
+
+////////////////////////////////////////////////////////////////////////////////////////
 // input mapping (Pocket pad -> Atari joystick 1/2 + console keys + two virtual keys)
 ////////////////////////////////////////////////////////////////////////////////////////
 
@@ -886,6 +968,8 @@ synch_3 s12(disk_detach_74, disk_detach_s, clk_core);
     wire stereo_s, pal_s;
 synch_3 s13(stereo_en, stereo_s, clk_core);
 synch_3 s14(pal_en, pal_s, clk_core);
+    wire [2:0] ram_size_s;   // quasi-static; the wrapper samples it in reset
+synch_3 #(.WIDTH(3)) s15(ram_size_en, ram_size_s, clk_core);
 
     wire consol_start  = cont1_key_s[15];    // Start button
     wire consol_select = cont1_key_s[14];    // Select button
@@ -944,6 +1028,7 @@ atari800_pocket atari (
     .h_pos          ( h_pos_s ),
     .stereo         ( stereo_s ),
     .pal            ( pal_s ),
+    .ram_size       ( ram_size_s ),
 
     .disk_size      ( disk_size_74 ),
     .disk_size_tog  ( disk_size_tog_s ),
@@ -955,6 +1040,14 @@ atari800_pocket atari (
     .st_be          ( st_be ),
     .st_rdata       ( st_rdata ),
     .st_ack         ( st_ack ),
+
+    .xr_req         ( xr_req ),
+    .xr_we          ( xr_we ),
+    .xr_addr        ( xr_addr ),
+    .xr_wdata       ( xr_wdata ),
+    .xr_be          ( xr_be ),
+    .xr_rdata       ( xr_rdata ),
+    .xr_ack         ( xr_ack ),
 
     .disk_act       ( ),
 

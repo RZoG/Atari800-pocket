@@ -41,6 +41,8 @@ cycle-exact 6502C, ANTIC, GTIA and POKEY, with disks loading over a real
 - **Original hardware fidelity** — NTSC or PAL timings from a genlocked
   line-buffer pipeline (no frame buffer, minimal latency), Altirra
   palette, 16-bit POKEY audio at 48 kHz, optional stereo (dual POKEY).
+- **Memory expansions** — 64K, 128K (130XE), 320K and 576K (Compy Shop or
+  Rambo banking) and 1088K, picked in Core Settings.
 
 ## Installation
 
@@ -76,9 +78,14 @@ Second controller (docked) maps to joystick 2.
   running; a later reset boots without it).
 - **Stereo POKEY** — adds a second POKEY at `$D210` on the right channel
   (the common stereo upgrade). Mono software then plays on the left
-  channel only, so leave it off unless the program is stereo.
+  channel only, so leave it off unless the program is stereo. The second
+  POKEY's IRQ is wired to the CPU like on PokeyMAX, so stereo detection
+  routines that use its timer interrupt see it.
 - **PAL (50 Hz)** — switches ANTIC/GTIA to PAL (312 lines, 50 Hz, PAL
   palette). Software checks this at boot: change it, then **Reset Atari**.
+- **Memory size** — 64K (800XL), 128K (130XE, default), 320K / 576K in
+  Compy Shop or Rambo banking, 1088K. Banks above 128 KB live in the
+  Pocket's second PSRAM chip. Takes effect at the next **Reset Atari**.
 
 ## Building from source
 
@@ -90,6 +97,8 @@ used for the simulation testbench — no commercial simulator needed.
 sim/run_sim.sh 60 1 sim/boot_test.atr   # full AltirraOS disk-boot sim
 SIM=nvc PAL=1 STEREO=1 sim/run_sim.sh 3  # NVC instead of GHDL (e.g. macOS,
                                          # `brew install nvc`), PAL + stereo
+SIM=nvc RAM=6 TEST=1 sim/run_sim.sh 2    # 1088K bank test (RAM=0..6)
+SIM=nvc STEREO=1 TEST=2 sim/run_sim.sh 2 # stereo POKEY detection test
 ```
 
 The script splits paths on spaces, so run it from a path without spaces.
@@ -115,10 +124,11 @@ sim/                            GHDL testbench: boots the real OS from a
                                 raster, CPU and SIO exchange numerically
 ```
 
-Memory map: 128 KB main RAM, OS and BASIC in BRAM; the disk image (up to
-8 MB) and cartridge (up to 4 MB) live in the Pocket's PSRAM behind a
-priority arbiter (cartridge fetches first — the 6502 bus window waits for
-no one).
+Memory map: the first 128 KB of RAM, OS and BASIC in BRAM; extended RAM
+banks above 128 KB (up to 1088K) in the second PSRAM chip, which only the
+6502/ANTIC bus uses; the disk image (up to 8 MB) and cartridge (up to 4 MB)
+in the first PSRAM behind a priority arbiter (cartridge fetches first — the
+6502 bus window waits for no one).
 
 There is **no soft CPU**: the Tang Nano build's PicoRV32 firmware existed
 to read the SD card; on the Pocket the host loads files into PSRAM through
@@ -129,7 +139,7 @@ drive. Everything interesting is plain VHDL and simulates in GHDL.
 
 - PAL mode keeps the NTSC master clock (CPU at 1.79 MHz instead of
   1.77 MHz), so PAL software runs ~0.9% fast and sounds ~0.9% sharp
-- 128 KB RAM (no RAMBO expansion yet)
+- No Axlon / 4 MB expansion
 - Disk writes persist for the session only (no write-back to the SD card)
 - Single drive (D1:), no cassette
 - No on-screen keyboard yet — BASIC and text adventures are not really

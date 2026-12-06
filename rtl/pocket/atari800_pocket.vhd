@@ -8,11 +8,15 @@
 --  * atari800core_simple_sdram (Mark Watson core, cycle_length=16,
 --    NTSC or PAL (live `pal` input), mono or stereo POKEY (`stereo` input),
 --    palette=0 => raw GTIA colour code on VIDEO_B)
---  * BRAM memory server on the core's SDRAM_* handshake (v1: all-BRAM)
---      0x000000-0x01FFFF  main RAM 128 KB   (RAM_SELECT = "001")
---      0x1F0000-0x1F1FFF  BASIC ROM  8 KB
---      0x1F4000-0x1F7FFF  OS ROM    16 KB   (XL mode)
---      0x400000-0x40FFFF  cartridge 64 KB   (addr[24:22] = "010")
+--  * Memory server on the core's SDRAM_* handshake
+--      0x000000-0x01FFFF  main RAM 128 KB   BRAM (64K base + 130XE banks)
+--      0x020000-0x10FFFF  extended RAM      second PSRAM (xr_* port), used
+--                                           by the 320K/576K/1088K modes
+--      0x1F0000-0x1F1FFF  BASIC ROM  8 KB   BRAM
+--      0x1F4000-0x1F7FFF  OS ROM    16 KB   BRAM (XL mode)
+--      0x400000-0x7FFFFF  cartridge 4 MB    PSRAM via the storage arbiter
+--    RAM_SELECT (memory size) comes from the `ram_size` input, latched
+--    while the Atari is held in reset.
 --    The APF streams data slots while the Atari is held in reset, so the
 --    loader owns the BRAM write port during reset and the core owns it after
 --    release — no dual-write-port RAM needed.
@@ -103,6 +107,12 @@ port (
     --           at boot, so change it and then reset the Atari
     stereo : in std_logic := '0';
     pal    : in std_logic := '0';
+    --   ram_size: RAM_SELECT code, taken over while reset_n = '0' (change
+    --           it, then reset the Atari): 000 64K, 001 128K (130XE),
+    --           010 320K Compy Shop, 011 320K Rambo, 100 576K Compy Shop,
+    --           101 576K Rambo, 110 1088K; 111 (Axlon) is not offered and
+    --           falls back to 128K
+    ram_size : in std_logic_vector(2 downto 0) := "001";
 
     -- exact disk file size (from APF datatable; latch on toggle change)
     disk_size     : in std_logic_vector(23 downto 0);
@@ -116,6 +126,17 @@ port (
     st_be    : out std_logic_vector(1 downto 0);
     st_rdata : in  std_logic_vector(15 downto 0);
     st_ack   : in  std_logic;
+
+    -- extended RAM port (second PSRAM in core_top, no other client): banks
+    -- above 128 KB. Word address = Atari linear address / 2, so only
+    -- 0x10000-0x87FFF is ever used. One access per Atari bus cycle.
+    xr_req   : out std_logic;
+    xr_we    : out std_logic;
+    xr_addr  : out std_logic_vector(21 downto 0);
+    xr_wdata : out std_logic_vector(15 downto 0);
+    xr_be    : out std_logic_vector(1 downto 0);
+    xr_rdata : in  std_logic_vector(15 downto 0) := (others => '0');
+    xr_ack   : in  std_logic := '0';
 
     disk_act : out std_logic;
 
@@ -193,6 +214,16 @@ architecture rtl of atari800_pocket is
     signal crt_wdata : std_logic_vector(15 downto 0) := (others => '0');
     signal crt_be    : std_logic_vector(1 downto 0) := "11";
     signal crt_ack   : std_logic;
+
+    -- extended RAM above 128 KB (second PSRAM, direct port, no arbiter)
+    signal xr_req_i, xr_we_i : std_logic := '0';
+    signal xr_addr_i  : std_logic_vector(21 downto 0) := (others => '0');
+    signal xr_wdata_i : std_logic_vector(15 downto 0) := (others => '0');
+    signal xr_be_i    : std_logic_vector(1 downto 0) := "11";
+    signal xram_q     : std_logic_vector(31 downto 0) := (others => '0');
+    signal sel_xram   : std_logic;
+    -- RAM_SELECT for the core, taken from ram_size while in reset
+    signal ram_select_r : std_logic_vector(2 downto 0) := "001";
 
     -- load-stream queues into PSRAM (clients 1/2): {waddr22, wdata16}
     type ldq_t is array (0 to 3) of std_logic_vector(37 downto 0);
@@ -429,6 +460,33 @@ begin
                 else
                     mreq_stage <= mreq_stage;   -- waiting for the arbiter
                 end if;
+            elsif sel_xram = '1' then
+                -- extended RAM bank above 128 KB: one 16-bit access on the
+                -- second PSRAM, same handshake as the cartridge path but
+                -- with nobody to wait for (core accesses are 8-bit; writes
+                -- carry the byte in both lanes, reads go through the byte
+                -- shifter below)
+                if xr_req_i = '0' and mreq_stage = "000" then
+                    xr_req_i   <= '1';
+                    xr_we_i    <= mreq_write;
+                    xr_addr_i  <= mreq_addr(22 downto 1);
+                    xr_wdata_i <= mreq_wdata(15 downto 0);
+                    if mreq_write = '0' then
+                        xr_be_i <= "11";
+                    elsif mreq_addr(0) = '1' then
+                        xr_be_i <= "10";
+                    else
+                        xr_be_i <= "01";
+                    end if;
+                    mreq_stage <= "001";
+                elsif xr_ack = '1' then
+                    xr_req_i <= '0';
+                    xram_q   <= xr_rdata & xr_rdata;
+                    mreq_stage <= "010";
+                elsif mreq_stage = "010" then
+                    sdram_complete <= '1';
+                    mreq_pending   <= '0';
+                end if;
             else
                 mreq_stage <= mreq_stage + 1;
                 -- deliver at ~6 cycles to match the SDRAM controller timing
@@ -445,12 +503,36 @@ begin
     sel_basic <= '1' when mreq_addr(24 downto 13) = "000011111000" else '0';           -- 0x1F0000
     sel_os    <= '1' when mreq_addr(24 downto 14) = "00001111101"  else '0';           -- 0x1F4000
     sel_cart  <= '1' when mreq_addr(24 downto 22) = "010"          else '0';           -- 0x400000+
+    sel_xram  <= '1' when unsigned(mreq_addr) >= to_unsigned(16#020000#, 25) and
+                          unsigned(mreq_addr) <  to_unsigned(16#110000#, 25) else '0'; -- banks 8-67
+
+    xr_req   <= xr_req_i;
+    xr_we    <= xr_we_i;
+    xr_addr  <= xr_addr_i;
+    xr_wdata <= xr_wdata_i;
+    xr_be    <= xr_be_i;
+
+    -- memory size: follow the setting only while the Atari is in reset, so
+    -- the banking never changes under a running program
+    ram_sel_latch : process(clk_core)
+    begin
+        if rising_edge(clk_core) then
+            if reset_n = '0' then
+                if ram_size = "111" then
+                    ram_select_r <= "001";
+                else
+                    ram_select_r <= ram_size;
+                end if;
+            end if;
+        end if;
+    end process;
 
     -- read mux (registered lane data, valid at mreq_stage=01)
     mem_word <= ram_q   when sel_ram   = '1' else
                 basic_q when sel_basic = '1' else
                 os_q    when sel_os    = '1' else
                 cart_q  when sel_cart  = '1' else
+                xram_q  when sel_xram  = '1' else
                 (others => '1');
 
     -- the address decoder consumes the requested byte from bits [7:0], so
@@ -1063,7 +1145,7 @@ begin
         MEMORY_READY_DMA => open,
         DMA_MEMORY_DATA => open,
 
-        RAM_SELECT   => "001",   -- 128 KB
+        RAM_SELECT   => ram_select_r,   -- from ram_size (Core Settings)
         PAL          => pal,     -- 0 = NTSC, 1 = PAL
         CLIP_SIDES   => '0',
         RESET_RNMI   => '0',

@@ -2,7 +2,9 @@
 # Analyze + elaborate + run the atari800_pocket testbench under GHDL (mcode)
 # or NVC (SIM=nvc; e.g. macOS: `brew install nvc`).
 # Usage: ./run_sim.sh [run_frames] [embedded_boot] [disk_file]
-# Extra testbench generics via env: PAL=1 (PAL machine), STEREO=1
+# Extra testbench generics via env: PAL=1 (PAL machine), STEREO=1,
+# RAM=<RAM_SELECT code 0..6>, TEST=1 (extended-RAM banks) / TEST=2 (stereo
+# POKEY detection)
 set -e
 cd "$(dirname "$0")"
 
@@ -14,6 +16,8 @@ FLAGS="--std=93c -fsynopsys -fexplicit"
 NVC_STD="--std=1993"
 PAL=${PAL:-0}
 STEREO=${STEREO:-0}
+RAM=${RAM:-1}
+TEST=${TEST:-0}
 RUN_FRAMES=${1:-3}
 EMBEDDED=${2:-0}
 DISK=${3:-}
@@ -105,16 +109,17 @@ for pass in 1 2 3; do
 done
 echo "=== analysis clean (pass $pass) ==="
 
-echo "=== running $RUN_FRAMES frames (PAL=$PAL STEREO=$STEREO) ==="
+echo "=== running $RUN_FRAMES frames (PAL=$PAL STEREO=$STEREO RAM=$RAM TEST=$TEST) ==="
 if [ "$SIM" = nvc ]; then
     $NVC $NVC_STD -e -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" \
         ${DISK:+-gDISK_FILE="$DISK"} -gPAL_MODE="$PAL" -gSTEREO_MODE="$STEREO" \
+        -gRAM_SIZE="$RAM" -gTEST_PROG="$TEST" \
         atari800_pocket_tb
     $NVC $NVC_STD -r --ieee-warnings=off atari800_pocket_tb 2>&1 > sim_run.log || true
 else
     $GHDL -e $FLAGS atari800_pocket_tb
     $GHDL -r $FLAGS atari800_pocket_tb -gRUN_FRAMES="$RUN_FRAMES" -gEMBEDDED_BOOT="$EMBEDDED" ${DISK:+-gDISK_FILE="$DISK"} \
-        -gPAL_MODE="$PAL" -gSTEREO_MODE="$STEREO" \
+        -gPAL_MODE="$PAL" -gSTEREO_MODE="$STEREO" -gRAM_SIZE="$RAM" -gTEST_PROG="$TEST" \
         --ieee-asserts=disable 2>&1 | grep -v "metavalue" > sim_run.log
 fi
 tail -60 sim_run.log

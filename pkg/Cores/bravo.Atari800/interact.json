@@ -45,6 +45,25 @@
         "writeonly": true,
         "address": "0x68",
         "defaultval": 0
+      },
+      {
+        "name": "Memory size",
+        "id": 17,
+        "type": "list",
+        "enabled": true,
+        "persist": true,
+        "writeonly": true,
+        "address": "0x6C",
+        "defaultval": 1,
+        "options": [
+          { "value": 0, "name": "64K (800XL)" },
+          { "value": 1, "name": "128K (130XE)" },
+          { "value": 2, "name": "320K (Compy Shop)" },
+          { "value": 3, "name": "320K (Rambo)" },
+          { "value": 4, "name": "576K (Compy Shop)" },
+          { "value": 5, "name": "576K (Rambo)" },
+          { "value": 6, "name": "1088K" }
+        ]
       }
     ],
     "messages": []
