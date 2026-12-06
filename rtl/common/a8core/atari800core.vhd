@@ -301,6 +301,11 @@ signal POKEY1_CHANNEL3 : std_logic_vector(3 downto 0);
 SIGNAL	POKEY2_DO :  STD_LOGIC_VECTOR(7 DOWNTO 0);
 SIGNAL	CACHE_POKEY2_DO :  STD_LOGIC_VECTOR(7 DOWNTO 0);
 SIGNAL	POKEY2_WRITE_ENABLE :  STD_LOGIC;
+-- Pocket port: the second POKEY's IRQ joins the CPU IRQ line in stereo mode
+-- (as on PokeyMAX and the usual stereo upgrades); stereo detection code that
+-- arms a timer IRQ on $D21x only works with it connected
+SIGNAL	POKEY2_IRQ :  STD_LOGIC;
+SIGNAL	POKEY_IRQ_ALL :  STD_LOGIC;
 signal POKEY2_CHANNEL0 : std_logic_vector(3 downto 0);
 signal POKEY2_CHANNEL1 : std_logic_vector(3 downto 0);
 signal POKEY2_CHANNEL2 : std_logic_vector(3 downto 0);
@@ -469,9 +474,15 @@ PORT MAP(CLK => CLK,
 		 CHANNEL_2_OUT => POKEY2_CHANNEL2,
 		 CHANNEL_3_OUT => POKEY2_CHANNEL3,
 		 DATA_OUT => POKEY2_DO,
+		 IRQ_N_OUT => POKEY2_IRQ,
 		 SIO_IN1 => '1',
-		 keyboard_response => "00",
+		 -- no keyboard on the second POKEY: both response lines idle high.
+		 -- ("00" read as a key + Shift/Break held forever, which raised
+		 -- keyboard/BREAK IRQs once the IRQ above is connected)
+		 keyboard_response => "11",
 		 pot_in=>"00000000");
+
+POKEY_IRQ_ALL <= POKEY_IRQ and (POKEY2_IRQ or not(STEREO));
 
 pia1 : entity work.pia
 PORT MAP(CLK => CLK,
@@ -795,7 +806,7 @@ VIDEO_G(video_bits-1 downto 0) <= VIDEO_G_VBXE(7 downto 8-video_bits) when VBXE_
 VIDEO_B(video_bits-1 downto 0) <= VIDEO_B_VBXE(7 downto 8-video_bits) when VBXE_SWITCH = '1' else VIDEO_B_GTIA(7 downto 8-video_bits);
 
 irq_glue1 : entity work.irq_glue
-PORT MAP(pokey_irq => POKEY_IRQ,
+PORT MAP(pokey_irq => POKEY_IRQ_ALL,
 		 pia_irqa => PIA_IRQA,
 		 pia_irqb => PIA_IRQB,
 		 pbi_irq => PBI_IRQ_N,
